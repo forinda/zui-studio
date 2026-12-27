@@ -1363,3 +1363,46 @@ test "a stopped fetch whose build.zig.zon can't be put back keeps it to put back
     try testing.expectEqualStrings(zon_before, try t.dir.readFile(testing.io, "proj/build.zig.zon", &rb));
     try testing.expect(s.app.pkg_before == null);
 }
+
+test "Build and Run wait while a stopped fetch's build.zig.zon can't be put back" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try packagesProject(&t);
+    try toolchain.fakeZig(&t, "bin/zig",
+        \\if [ "$1" = version ]; then echo 0.17.0; exit 0; fi
+        \\echo changed > build.zig.zon; exec sleep 30
+    );
+    var b: [2][128]u8 = undefined;
+    var s = try studioIn(&t, try std.fmt.bufPrint(&b[0], ".zig-cache/tmp/{s}/bin", .{t.sub_path}));
+    defer s.deinit();
+    defer s.app.closeProject();
+    try s.app.openProject(gpa, testing.io, try std.fmt.bufPrint(&b[1], ".zig-cache/tmp/{s}/proj", .{t.sub_path}), null);
+    try settleUntil(&s, zigKnown);
+    zui.testing.press(try s.window(), .p, .{ .ctrl = true, .shift = true });
+    try s.run();
+    try addPackage(&s, "greet", "/x");
+    var rb: [4096]u8 = undefined;
+    for (0..300) |_| {
+        if (std.mem.eql(u8, "changed\n", t.dir.readFile(testing.io, "proj/build.zig.zon", &rb) catch "")) break;
+        std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+    } else return error.TimedOut;
+    var pb: [160]u8 = undefined;
+    const pd = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/proj\x00", .{t.sub_path});
+    _ = std.os.linux.chmod(pd[0 .. pd.len - 1 :0], 0o555);
+    defer _ = std.os.linux.chmod(pd[0 .. pd.len - 1 :0], 0o755);
+    zui.testing.press(try s.window(), .f5, .{ .shift = true });
+    try settleUntil(&s, notBuilding);
+    for (0..50) |_| {
+        if (std.mem.indexOf(u8, s.app.pkg_status.items, "couldn't be put back") != null) break;
+        _ = try s.window();
+        try s.run();
+        std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+    } else return error.TimedOut;
+    try testing.expect(s.app.pkg_before != null);
+    for ([_]zui.Key{ .b, .f5 }) |k| {
+        zui.testing.press(try s.window(), k, if (k == .b) .{ .ctrl = true } else .{});
+        try s.run();
+        try testing.expect(s.app.job.?.kind == .fetch and !building(&s.app));
+        try testing.expect(std.mem.indexOf(u8, s.app.build_output.items, "put back") != null);
+    }
+}

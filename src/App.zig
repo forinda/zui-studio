@@ -380,6 +380,12 @@ fn startJob(app: *App, f: *zui.Ui.Frame, kind: build_run.Kind) !void {
     const io = f.io orelse return;
     if (app.zig.usable() == null) return;
     app.fetchStopped(true);
+    // The stopped fetch's backup still to put back: its job kept until then.
+    if (app.pkg_stopping) {
+        app.build_output.clearRetainingCapacity();
+        app.bringForward(build_panel);
+        return app.buildNote("{s} waits: build.zig.zon couldn't be put back as it was after the stopped fetch. It's tried again first.", .{kind.words()});
+    }
     var pin: toolchain.Pin = undefined;
     const zig = app.zig.usableVerified(io, &pin) orelse {
         // Not the program allowed any more: not run, asked about again.
