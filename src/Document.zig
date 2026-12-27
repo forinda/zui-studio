@@ -15,6 +15,9 @@ const Document = @This();
 pub const max_nodes = 256;
 /// A name's bytes, at most (longer ones are cut).
 pub const max_name = 32;
+/// The farthest a node's x or y is from the origin, either way: edits
+/// stop there, and a design file is read within it.
+pub const max_coord: f32 = 1e5;
 
 /// What a node is.
 pub const Kind = enum { frame, rectangle, ellipse, text };
@@ -104,7 +107,7 @@ pub fn fromStored(s: *const Stored) Document {
 }
 
 fn finite(v: f32) f32 {
-    return if (std.math.isFinite(v)) std.math.clamp(v, -1e5, 1e5) else 0;
+    return if (std.math.isFinite(v)) std.math.clamp(v, -max_coord, max_coord) else 0;
 }
 
 /// A hash of what's drawn (not the selection): a change to it is an edit.
@@ -131,6 +134,8 @@ selected: ?u16 = null,
 pub fn add(d: *Document, kind: Kind, name: []const u8, rect: Rect, fill: Color, parent: ?u16) error{Full}!u16 {
     if (d.len >= max_nodes) return error.Full;
     var n: Node = .{ .kind = kind, .rect = rect, .fill = fill, .parent = parent };
+    n.rect.x = std.math.clamp(rect.x, -max_coord, max_coord);
+    n.rect.y = std.math.clamp(rect.y, -max_coord, max_coord);
     var len: usize = 0;
     while (len < name.len) {
         const step = std.unicode.utf8ByteSequenceLength(name[len]) catch break;
@@ -165,14 +170,35 @@ pub fn hit(d: *const Document, x: f32, y: f32) ?u16 {
     return null;
 }
 
-/// Moves node `i` by (dx, dy), its children with it.
+/// Moves node `i` by (dx, dy), its children with it, no further than
+/// keeps each within `max_coord` (so they keep their places in it).
 pub fn move(d: *Document, i: u16, dx: f32, dy: f32) void {
-    for (d.nodes[0..d.len], 0..) |*n, k| {
-        if (k == i or d.inside(@intCast(k), i)) {
-            n.rect.x += dx;
-            n.rect.y += dy;
-        }
+    if (i >= d.len) return;
+    var buf: [max_nodes]u16 = undefined;
+    const sub = d.subtree(i, &buf);
+    const by = d.within(sub, dx, dy);
+    for (sub) |k| {
+        d.nodes[k].rect.x += by[0];
+        d.nodes[k].rect.y += by[1];
     }
+}
+
+/// (dx, dy) cut so that every node of `sub` moved by it stays within
+/// `max_coord`.
+fn within(d: *const Document, sub: []const u16, dx: f32, dy: f32) [2]f32 {
+    var lo: [2]f32 = .{ std.math.inf(f32), std.math.inf(f32) };
+    var hi: [2]f32 = .{ -std.math.inf(f32), -std.math.inf(f32) };
+    for (sub) |k| {
+        const r = d.nodes[k].rect;
+        lo = .{ @min(lo[0], r.x), @min(lo[1], r.y) };
+        hi = .{ @max(hi[0], r.x), @max(hi[1], r.y) };
+    }
+    var out: [2]f32 = .{ dx, dy };
+    for (0..2) |a| {
+        if (!std.math.isFinite(out[a])) out[a] = 0;
+        out[a] = std.math.clamp(out[a], @min(0, -max_coord - lo[a]), @max(0, max_coord - hi[a]));
+    }
+    return out;
 }
 
 /// Whether node `k` is somewhere inside node `i`.
@@ -258,10 +284,11 @@ pub fn duplicate(d: *Document, i: u16, dx: f32, dy: f32) error{Full}!u16 {
     const from = d.subtree(i, &buf);
     if (d.len + from.len > max_nodes) return error.Full;
     const first = d.len;
+    const by = d.within(from, dx, dy);
     for (from, 0..) |k, j| {
         var node = d.nodes[k];
-        node.rect.x += dx;
-        node.rect.y += dy;
+        node.rect.x += by[0];
+        node.rect.y += by[1];
         if (k != i) node.parent = first + @as(u16, @intCast(std.mem.indexOfScalar(u16, from, node.parent.?).?));
         d.nodes[first + j] = node;
     }
@@ -504,4 +531,25 @@ test "names are always UTF-8: cut on a character, a paste whose names aren't ref
     const back = fromStored(&f.value);
     try testing.expectEqualStrings(d.nodes[i].name(), back.nodes[i].name());
     try testing.expectEqualStrings(d.nodes[j].name(), back.nodes[j].name());
+}
+
+test "a node's place stays within max_coord as it's edited, so the design reads back the same" {
+    var d = sample();
+    const rel = d.nodes[1].rect.x - d.nodes[0].rect.x;
+    // Properties' X at its bound: what's inside stays inside the bound too.
+    d.move(0, max_coord - d.nodes[0].rect.x, 0);
+    for (d.all()) |n| try testing.expect(@abs(n.rect.x) <= max_coord and @abs(n.rect.y) <= max_coord);
+    try testing.expectEqual(rel, d.nodes[1].rect.x - d.nodes[0].rect.x);
+    _ = try d.duplicate(0, max_coord, -max_coord);
+    for (d.all()) |n| try testing.expect(@abs(n.rect.x) <= max_coord and @abs(n.rect.y) <= max_coord);
+    const far = try d.add(.rectangle, "Far", .{ .x = 3e6, .y = -3e6, .w = 10, .h = 10 }, .hex(0), null);
+    try testing.expectEqual(max_coord, d.nodes[far].rect.x);
+    var stored: Stored = .{};
+    defer {
+        for (stored.nodes.items) |*n| n.name.deinit(testing.allocator);
+        stored.nodes.deinit(testing.allocator);
+    }
+    try d.store(testing.allocator, &stored);
+    const back = fromStored(&stored);
+    for (d.all(), back.nodes[0..back.len]) |a, b| try testing.expectEqual(a.rect, b.rect);
 }
