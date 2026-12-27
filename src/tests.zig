@@ -159,12 +159,35 @@ test "the Rectangle tool draws a rectangle in the frame, then hands back to Move
     _ = try s.find(.{ .role = .status, .label = "Rectangle 2  100%" });
 }
 
+test "a layout kept before the Build panel was there gets it under the canvas" {
+    var t = testing.tmpDir(.{});
+    defer t.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try Project.testProject(&t, &buf);
+    {
+        var s: Studio = .init();
+        defer s.deinit();
+        try s.app.openProject(gpa, testing.io, path, null);
+        try s.run();
+        s.app.layout = try zui.widgets.DockLayout.parse("(row 1 (stack 0 properties) 4 (stack 0 canvas) 1 (stack 0 layers assets))", &App.panels);
+        s.app.closeProject();
+    }
+    var s: Studio = .init();
+    defer s.deinit();
+    defer s.app.closeProject();
+    try s.app.openProject(gpa, testing.io, path, null);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try s.app.layout.write(&App.panels, &out.writer);
+    try testing.expectEqualStrings("(row 1 (stack 0 properties) 4 (column 1 (stack 0 canvas) 1 (stack 0 build)) 1 (stack 0 layers assets))", out.written());
+}
+
 test "a project closed and opened again comes back as it was: layout, zoom, scroll, selection" {
     var t = testing.tmpDir(.{});
     defer t.cleanup();
     var buf: [128]u8 = undefined;
     const path = try Project.testProject(&t, &buf);
-    const moved = "(row 1 (stack 0 properties) 4 (stack 0 canvas) 1 (stack 0 layers assets))";
+    const moved = "(row 1 (stack 0 properties build) 4 (stack 0 canvas) 1 (stack 0 layers assets))";
     {
         var s: Studio = .init();
         defer s.deinit();
@@ -613,4 +636,73 @@ test "a project's Zig that couldn't be saved to its manifest isn't allowed" {
     try settleUntil(&s, zigKnown);
     try testing.expect(s.app.zig.usable() == null);
     try testing.expectEqual(0, s.app.zig_session_record.items.len);
+}
+
+fn notBuilding(a: *App) bool {
+    return if (a.job) |*j| !j.running() else false;
+}
+
+fn building(a: *App) bool {
+    return if (a.job) |*j| j.running() else false;
+}
+
+test "the Build panel: Build in the project's folder, Zig's errors listed, Run asked about while one runs, Stop" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try toolchain.fakeZig(&t, "bin/zig",
+        \\if [ "$1" = version ]; then echo 0.17.0; exit 0; fi
+        \\pwd > "$(dirname "$0")/ran"; echo "$@" >> "$(dirname "$0")/ran"
+        \\if [ "$1" = build ] && [ "$2" = run ]; then echo running; exec sleep 30; fi
+        \\echo "src/main.zig:3:5: error: expected ';'" >&2
+        \\exit 1
+    );
+    var b: [2][128]u8 = undefined;
+    const bin = try std.fmt.bufPrint(&b[0], ".zig-cache/tmp/{s}/bin", .{t.sub_path});
+    var s = try studioIn(&t, bin);
+    defer s.deinit();
+    const path = try Project.testProject(&t, &b[1]);
+    // Disabled until a project and a Zig are there, said why.
+    try s.run();
+    try testing.expect((try s.find(.{ .role = .button, .label = "Build" })).state.disabled);
+    try s.app.openProject(gpa, testing.io, path, null);
+    try settleUntil(&s, zigKnown);
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Build" }));
+    try settleUntil(&s, notBuilding);
+    var rb: [1024]u8 = undefined;
+    const ran_text = try t.dir.readFile(testing.io, "bin/ran", &rb);
+    var whole: [std.fs.max_path_bytes]u8 = undefined;
+    const proj = whole[0..try std.Io.Dir.cwd().realPathFile(testing.io, path, &whole)];
+    try testing.expect(std.mem.startsWith(u8, ran_text, proj));
+    try testing.expect(std.mem.indexOf(u8, ran_text, "\nbuild") != null);
+    // The build file written first.
+    _ = try t.dir.statFile(testing.io, "build/zui_project.zig", .{});
+    _ = try s.find(.{ .label = "Build failed (exit status 1)." });
+    _ = try s.find(.{ .role = .button, .label = "src/main.zig:3:5: expected ';'" });
+    var audit = try zui.testing.audit(gpa, .fromUi(&s.ui, s.win.?.bitmap()));
+    defer audit.deinit();
+    try audit.expectAccessible(.{});
+    // Run; Run again asks first.
+    zui.testing.press(try s.window(), .f5, .{});
+    try settleUntil(&s, building);
+    zui.testing.press(try s.window(), .f5, .{});
+    try s.run();
+    _ = try s.find(.{ .role = .dialog, .label = "Stop the Running Build?" });
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Stop and Start Again" }));
+    try settleUntil(&s, building);
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Stop" }));
+    try settleUntil(&s, notBuilding);
+    _ = try s.find(.{ .label = "Stopped." });
+    // A run ends with the project.
+    zui.testing.press(try s.window(), .f5, .{});
+    try settleUntil(&s, building);
+    const pid = s.app.job.?.pid.?;
+    s.app.closeProject();
+    try testing.expect(s.app.job == null);
+    for (0..100) |_| {
+        if (std.os.linux.kill(pid, @fromBackingInt(@intCast(0))) != 0) break;
+        // Reaped on a later turn of the loop.
+        _ = try s.window();
+        try s.run();
+        std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+    } else return error.StillRunning;
 }

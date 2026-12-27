@@ -42,4 +42,5 @@ test {
     _ = @import("project/Project.zig");
     _ = @import("project/starter.zig");
     _ = @import("project/toolchain.zig");
+    _ = @import("project/build_run.zig");
 }

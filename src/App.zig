@@ -13,6 +13,8 @@ const Project = @import("project/Project.zig");
 const Manifest = @import("project/Manifest.zig");
 const starter = @import("project/starter.zig");
 const toolchain = @import("project/toolchain.zig");
+const build_run = @import("project/build_run.zig");
+const build_file = @import("project/build_file.zig");
 const log = std.log.scoped(.studio);
 
 const App = @This();
@@ -67,6 +69,14 @@ zig_session_record: std.ArrayList(u8) = .empty,
 io: ?std.Io = null,
 /// The frame loop's sources, kept for `deinit` to stop what runs.
 sources: ?*zui.Sources = null,
+/// Build and Run: the job running or last run, its output as it came,
+/// a second one waiting for the person to stop the first, the last
+/// place a listed error asked to open.
+job: ?build_run.Job = null,
+build_output: std.ArrayList(u8) = .empty,
+build_ask: bool = false,
+build_pending: build_run.Kind = .build,
+build_opened: std.ArrayList(u8) = .empty,
 /// Preferences: shown, its state, the Zig paths as typed.
 prefs_open: bool = false,
 prefs: w.Preferences = .{},
@@ -124,7 +134,7 @@ pub const setting_zls = "zls.path";
 pub fn deinit(app: *App) void {
     app.closeProject();
     app.new_form.deinit();
-    for ([_]*std.ArrayList(u8){ &app.new_auto_id, &app.new_note, &app.new_confirmed, &app.pref_zig, &app.pref_zig_project, &app.pref_zls, &app.zig_session_record }) |l| l.deinit(app.gpa);
+    for ([_]*std.ArrayList(u8){ &app.new_auto_id, &app.new_note, &app.new_confirmed, &app.pref_zig, &app.pref_zig_project, &app.pref_zls, &app.zig_session_record, &app.build_output, &app.build_opened }) |l| l.deinit(app.gpa);
     app.prefs.deinit(app.gpa);
     app.zig.deinit(app.sources);
     if (app.settings) |*st| st.deinit();
@@ -137,9 +147,32 @@ pub const panels = [_]w.DockPanel{
     .{ .id = "assets", .title = "Assets", .closable = false },
     .{ .id = "canvas", .title = "Canvas", .closable = false },
     .{ .id = "properties", .title = "Properties", .closable = false },
+    .{ .id = "build", .title = "Build", .closable = false },
+};
+const build_panel = 4;
+const canvas_panel = 2;
+
+const initial_layout = blk: {
+    @setEvalBranchQuota(10_000);
+    break :blk w.DockLayout.parse("(row 1 (stack 0 layers assets) 4 (column 3 (stack 0 canvas) 1 (stack 0 build)) 1 (stack 0 properties))", &panels) catch unreachable;
 };
 
-const initial_layout = w.DockLayout.parse("(row 1 (stack 0 layers assets) 4 (stack 0 canvas) 1 (stack 0 properties))", &panels) catch unreachable;
+/// A layout saved before a panel was added gets it: Build under the canvas.
+fn withEveryPanel(l: w.DockLayout) w.DockLayout {
+    var out = l;
+    if (out.stackOf(build_panel) == null) {
+        const at = out.stackOf(canvas_panel) orelse return initial_layout;
+        out.dock(build_panel, at, .bottom) catch return initial_layout;
+    }
+    return out;
+}
+
+/// Shows `panel`'s tab in its stack.
+fn bringForward(app: *App, which: u16) void {
+    const st = app.layout.stackOf(which) orelse return;
+    const n = &app.layout.nodes[st];
+    if (std.mem.indexOfScalar(u16, n.panels(), which)) |k| n.active = @intCast(k);
+}
 
 pub const Msg = union(enum) { action: []const u8 };
 
@@ -165,6 +198,9 @@ fn actions(app: *const App, f: *zui.Ui.Frame) ![]zui.Action {
         .{ .name = "tool_hand", .label = "Hand", .shortcut = .{ .key = .h }, .checked = app.tool == .hand },
         .{ .name = "new_project", .label = "New Project…", .shortcut = .{ .key = .n, .mods = .{ .ctrl = true, .shift = true } } },
         .{ .name = "preferences", .label = "Preferences", .shortcut = .ctrl(.comma) },
+        .{ .name = "build", .label = "Build", .shortcut = .ctrl(.b), .enabled = app.canBuild() },
+        .{ .name = "run", .label = "Run", .shortcut = .{ .key = .f5 }, .enabled = app.canBuild() },
+        .{ .name = "stop", .label = "Stop", .shortcut = .{ .key = .f5, .mods = .{ .shift = true } }, .enabled = app.building() },
     });
 }
 
@@ -173,13 +209,22 @@ pub const max_zoom = 8;
 
 pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) !void {
     const name = msg.action;
+    const eql = std.mem.eql;
     if (std.mem.startsWith(u8, name, "new_")) return app.newProject(f, name);
+    if (std.mem.startsWith(u8, name, "build_open_")) return app.openDiag(f, name["build_open_".len..]);
+    if (eql(u8, name, "build") or eql(u8, name, "run")) return app.startJob(f, if (eql(u8, name, "run")) .run else .build);
+    if (eql(u8, name, "stop")) return app.stopJob();
+    if (eql(u8, name, "build_cancel")) app.build_ask = false;
+    if (eql(u8, name, "build_restart")) {
+        app.build_ask = false;
+        app.stopJob();
+        return app.startJob(f, app.build_pending);
+    }
     if (std.mem.startsWith(u8, name, "pref_")) {
         // The probe starts again in the next frame: ask for it.
         f.redrawIn(1);
         return app.preference(name);
     }
-    const eql = std.mem.eql;
     if (eql(u8, name, "new")) app.doc = .{};
     if (eql(u8, name, "zoom_in")) app.zoom = @min(max_zoom, app.zoom * 1.25);
     if (eql(u8, name, "zoom_out")) app.zoom = @max(min_zoom, app.zoom / 1.25);
@@ -192,6 +237,78 @@ pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) !void {
     if (std.mem.startsWith(u8, name, "tool_")) {
         if (std.meta.stringToEnum(Tool, name["tool_".len..])) |t| app.tool = t;
     }
+}
+
+/// Whether Build and Run can start: a project open and a usable Zig.
+fn canBuild(app: *const App) bool {
+    return app.project != null and app.zig.usable() != null;
+}
+
+fn building(app: *const App) bool {
+    return if (app.job) |*j| j.running() else false;
+}
+
+/// Build or Run in the project's folder: the build file regenerated
+/// first; one already running asked about first.
+fn startJob(app: *App, f: *zui.Ui.Frame, kind: build_run.Kind) !void {
+    if (app.building()) {
+        app.build_pending = kind;
+        app.build_ask = true;
+        return;
+    }
+    const p = app.project orelse return;
+    const zig = app.zig.usable() orelse return;
+    const s = f.sources orelse return;
+    const io = f.io orelse return;
+    app.build_output.clearRetainingCapacity();
+    app.bringForward(build_panel);
+    var dir = std.Io.Dir.cwd().openDir(io, p.path, .{}) catch |e| return app.buildNote("The project's folder doesn't open ({t}).", .{e});
+    defer dir.close(io);
+    var problem: Manifest.Problem = .{};
+    defer problem.deinit();
+    _ = build_file.regenerate(app.gpa, io, dir, &problem) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        if (problem.diag.errors.len > 0) return app.buildNote("{f}", .{problem.fmt("zui.zon")});
+        return app.buildNote("build/zui_project.zig couldn't be written ({t}).", .{e});
+    };
+    app.job = build_run.Job.start(s, io, kind, zig, p.path) catch |e| return app.buildNote("{s} couldn't start ({t}).", .{ kind.words(), e });
+    f.redrawIn(1);
+}
+
+fn stopJob(app: *App) void {
+    const s = app.sources orelse return;
+    if (app.job) |*j| j.stop(s);
+}
+
+/// A line of the Build panel's own, in place of output.
+fn buildNote(app: *App, comptime fmt: []const u8, args: anytype) !void {
+    try app.build_output.print(app.gpa, fmt ++ "\n", args);
+}
+
+/// The job's output and exit taken; the panel brought forward when it
+/// failed; frames asked while it runs.
+fn pollJob(app: *App, f: *zui.Ui.Frame) void {
+    const s = f.sources orelse return;
+    const j = if (app.job) |*j| j else return;
+    if (!j.running()) return;
+    _ = j.poll(app.gpa, s, f.exits, &app.build_output);
+    if (j.running()) f.redrawIn(100) else if (j.failed()) app.bringForward(build_panel);
+}
+
+/// A listed error clicked: its file opened (the desktop's app for it).
+fn openDiag(app: *App, f: *zui.Ui.Frame, index: []const u8) !void {
+    const k = std.fmt.parseInt(usize, index, 10) catch return;
+    var buf: [build_run.max_diagnostics]build_run.Diag = undefined;
+    const ds = build_run.diagnostics(app.build_output.items, &buf);
+    if (k >= ds.len) return;
+    const p = app.project orelse return;
+    const d = ds[k];
+    app.build_opened.clearRetainingCapacity();
+    if (std.fs.path.isAbsolute(d.path)) try app.build_opened.appendSlice(app.gpa, d.path) else try app.build_opened.print(app.gpa, "{s}/{s}", .{ p.path, d.path });
+    // ponytail: opened by the desktop's default app, without its line:
+    // a screen opened on the canvas and a source view with the line come
+    // with screens saved (#1) and an editor.
+    _ = f.openFile(app.build_opened.items) catch |e| log.info("{s} not opened: {t}", .{ app.build_opened.items, e });
 }
 
 /// A preference edited: kept (the studio's settings, the project's
@@ -467,7 +584,7 @@ pub fn openProject(app: *App, gpa: std.mem.Allocator, io: std.Io, path: []const 
     app.zoom = if (std.math.isNan(v.zoom)) 1 else std.math.clamp(v.zoom, min_zoom, max_zoom);
     app.pan = .{ finiteOr(v.pan_x, 48), finiteOr(v.pan_y, 48) };
     app.layout = initial_layout;
-    if (p.state.value.layout.items.len > 0) app.layout = w.DockLayout.parse(p.state.value.layout.items, &panels) catch initial_layout;
+    if (p.state.value.layout.items.len > 0) app.layout = withEveryPanel(w.DockLayout.parse(p.state.value.layout.items, &panels) catch initial_layout);
     const sel = p.state.value.selected;
     app.doc.select(if (sel) |k| (if (k < app.doc.len) @intCast(k) else null) else null);
     try set(gpa, &app.pref_zig_project, p.manifest.zig orelse "");
@@ -485,6 +602,9 @@ fn finiteOr(v: f32, default: f32) f32 {
 pub fn closeProject(app: *App) void {
     const p = if (app.project) |*p| p else return;
     app.keep(p) catch |e| log.warn("the studio's state for the project not kept: {t}", .{e});
+    // What it built or runs ends with it.
+    app.stopJob();
+    app.job = null;
     p.close();
     app.project = null;
     app.pref_zig_project.clearRetainingCapacity();
@@ -513,6 +633,7 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
     f.title = "zui Studio";
     try app.tookFolder(f);
     try app.lookForZig(f);
+    app.pollJob(f);
     try zui.builder.render(f, app, screen);
 }
 
@@ -528,6 +649,7 @@ fn screen(app: *const App, ui: *Ui) void {
             .{ .label = "File", .items = &.{ .{ .action = &acts[15] }, .{ .action = &acts[0] }, .{ .action = &acts[1] }, .{ .action = &acts[2] } } },
             .{ .label = "Edit", .items = &.{ .{ .action = &acts[3] }, .{ .action = &acts[4] }, .{ .label = "", .separator = true }, .{ .action = &acts[16] } } },
             .{ .label = "View", .items = &.{ .{ .action = &acts[5] }, .{ .action = &acts[6] }, .{ .action = &acts[7] } } },
+            .{ .label = "Run", .items = &.{ .{ .action = &acts[17] }, .{ .action = &acts[18] }, .{ .action = &acts[19] } } },
             .{ .label = "Help", .items = &.{.{ .action = &acts[8] }} },
         }).set(.label, "Menu").set(.width, .grow).set(.height, row_h),
         ui.toolbar(&tools).set(.label, "Tools").set(.width, .grow).set(.height, row_h),
@@ -544,6 +666,15 @@ fn screen(app: *const App, ui: *Ui) void {
         newProjectDialog(app, ui),
         ui.preferencesDialog(&pref_pages, .prefs_open, .prefs).mount(.{zigPage(app, ui)}),
         zigAskDialog(app, ui),
+        ui.dialog("Stop the Running Build?", .build_ask).set(.width, .fixed(400)).on(.close, .{ .action = "build_cancel" }).mount(.{
+            ui.column().set(.padding, .all(.lg)).set(.gap, .md).set(.width, .grow).mount(.{
+                ui.label("A build or run is still going. Stop it and start again?").set(.wrap, true).set(.width, .grow),
+                ui.row().set(.gap, .sm).set(.width, .grow).set(.main_align, .end).mount(.{
+                    ui.button("Cancel").on(.click, .{ .action = "build_cancel" }),
+                    ui.button("Stop and Start Again").on(.click, .{ .action = "build_restart" }),
+                }),
+            }),
+        }),
     });
 }
 
@@ -618,8 +749,37 @@ fn panel(app: *const App, ui: *Ui, i: usize) Ui.Node {
         0 => ui.custom(a, layersPanel).set(.height, .grow).node(),
         2 => ui.custom(a, canvas.draw).set(.height, .grow).node(),
         3 => ui.custom(a, propertiesPanel).set(.height, .grow).node(),
+        build_panel => buildPanel(app, ui),
         else => ui.label("No assets yet.").set(.role, .caption).node(),
     };
+}
+
+/// The Build panel: Build, Run and Stop, how it stands, Zig's errors as
+/// links, the output as it came.
+fn buildPanel(app: *const App, ui: *Ui) Ui.Node {
+    const can = app.canBuild();
+    const why = if (app.project == null) "Open a project to build it" else if (can) "" else "Choose a Zig 0.17 in Preferences › Zig";
+    var says: []const u8 = if (app.project == null) "No project open." else if (!can) "No Zig 0.17: choose one in Preferences › Zig." else "";
+    if (app.job) |*j| {
+        var out: std.Io.Writer.Allocating = .init(ui.f.arena);
+        j.say(&out.writer) catch {};
+        says = out.written();
+    }
+    var buf: [build_run.max_diagnostics]build_run.Diag = undefined;
+    const ds = build_run.diagnostics(app.build_output.items, &buf);
+    const errs = ui.column().set(.gap, .xs).set(.width, .grow);
+    for (ds, 0..) |d, k|
+        _ = errs.mount(.{ui.button(ui.fmt("{s}:{d}:{d}: {s}", .{ d.path, d.line, d.col, d.message })).set(.variant, .flat).on(.click, .{ .action = ui.fmt("build_open_{d}", .{k}) })});
+    return ui.column().set(.padding, .all(.sm)).set(.gap, .sm).set(.width, .grow).set(.height, .grow).mount(.{
+        ui.row().set(.gap, .sm).set(.width, .grow).set(.cross_align, .center).mount(.{
+            ui.button("Build").set(.disabled, !can).set(.tooltip, why).on(.click, .{ .action = "build" }),
+            ui.button("Run").set(.disabled, !can).set(.tooltip, why).on(.click, .{ .action = "run" }),
+            ui.button("Stop").set(.disabled, !app.building()).on(.click, .{ .action = "stop" }),
+            ui.label(says).set(.width, .grow),
+        }),
+        errs,
+        ui.textArea("Build Output", .build_output, null).set(.read_only, true).set(.width, .grow).set(.height, .grow),
+    }).node();
 }
 
 /// The document's nodes as a tree, the selection the canvas's.

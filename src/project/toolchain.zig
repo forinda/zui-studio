@@ -457,7 +457,7 @@ pub fn fakeZig(t: *testing.TmpDir, sub: []const u8, body: []const u8) !void {
     if (std.fs.path.dirname(sub)) |d| try t.dir.createDirPath(testing.io, d);
     var f = try t.dir.createFile(testing.io, sub, .{ .permissions = .fromMode(0o755) });
     defer f.close(testing.io);
-    var buf: [256]u8 = undefined;
+    var buf: [1024]u8 = undefined;
     const text = try std.fmt.bufPrint(&buf, "#!/bin/sh\n{s}\n", .{body});
     try f.writeStreamingAll(testing.io, text);
 }

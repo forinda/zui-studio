@@ -219,6 +219,18 @@ project's folder before it is looked at or run; a bare name (`zig`) is never loo
 `zig version`'s output is read a bounded amount each poll, the deadline checked first; past 256 bytes it isn't
 Zig and is stopped at once.
 
+
+### Build and Run
+
+The Build panel (a dock panel under the canvas; a layout kept before it was there gets it there) has Build (Ctrl+B),
+Run (F5) and Stop (Shift+F5), also in the Run menu, disabled with a reason until a project and a usable Zig are there.
+Build and Run regenerate `build/zui_project.zig` first, then run `zig build` or `zig build run` with the chosen Zig in
+the project's folder (`build_run.Job`). zui's `Sources.spawn` has no working directory or process group, so the job
+is `/bin/sh -c 'cd -- "$1" && exec setsid "$@"'`: its first line names its pid, which is its process group's, and Stop
+kills the whole group (a run's own children too). Output from stdout and stderr is kept to 1 MiB, the rest cut; Zig's
+`path:line:col: error:` lines are listed above it as buttons opening the file with the desktop's app (the line is
+lost: a source view comes later). A Build or Run while one is going asks "Stop the Running Build?" first. A failed
+build brings the panel forward. Closing the project stops what it started.
 ### Plugins (seam now, editor plugins later)
 
 - Build-time plugins: in the format now (`.plugins`), as above.
