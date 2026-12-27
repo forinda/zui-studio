@@ -15,6 +15,7 @@ const starter = @import("project/starter.zig");
 const toolchain = @import("project/toolchain.zig");
 const build_run = @import("project/build_run.zig");
 const build_file = @import("project/build_file.zig");
+const packages = @import("project/packages.zig");
 const log = std.log.scoped(.studio);
 
 const App = @This();
@@ -77,6 +78,15 @@ build_output: std.ArrayList(u8) = .empty,
 build_ask: bool = false,
 build_pending: build_run.Kind = .build,
 build_opened: std.ArrayList(u8) = .empty,
+/// Project › Packages: shown, the name and URL typed, what came of the
+/// last add or remove in words, the package being added and
+/// `build.zig.zon` as it was before (put back if the add fails).
+pkg_open: bool = false,
+pkg_name: std.ArrayList(u8) = .empty,
+pkg_url: std.ArrayList(u8) = .empty,
+pkg_status: std.ArrayList(u8) = .empty,
+pkg_adding: std.ArrayList(u8) = .empty,
+pkg_before: ?[]u8 = null,
 /// Preferences: shown, its state, the Zig paths as typed.
 prefs_open: bool = false,
 prefs: w.Preferences = .{},
@@ -134,7 +144,8 @@ pub const setting_zls = "zls.path";
 pub fn deinit(app: *App) void {
     app.closeProject();
     app.new_form.deinit();
-    for ([_]*std.ArrayList(u8){ &app.new_auto_id, &app.new_note, &app.new_confirmed, &app.pref_zig, &app.pref_zig_project, &app.pref_zls, &app.zig_session_record, &app.build_output, &app.build_opened }) |l| l.deinit(app.gpa);
+    for ([_]*std.ArrayList(u8){ &app.new_auto_id, &app.new_note, &app.new_confirmed, &app.pref_zig, &app.pref_zig_project, &app.pref_zls, &app.zig_session_record, &app.build_output, &app.build_opened, &app.pkg_name, &app.pkg_url, &app.pkg_status, &app.pkg_adding }) |l| l.deinit(app.gpa);
+    if (app.pkg_before) |bytes| app.gpa.free(bytes);
     app.prefs.deinit(app.gpa);
     app.zig.deinit(app.sources);
     if (app.settings) |*st| st.deinit();
@@ -201,6 +212,7 @@ fn actions(app: *const App, f: *zui.Ui.Frame) ![]zui.Action {
         .{ .name = "build", .label = "Build", .shortcut = .ctrl(.b), .enabled = app.canBuild() },
         .{ .name = "run", .label = "Run", .shortcut = .{ .key = .f5 }, .enabled = app.canBuild() },
         .{ .name = "stop", .label = "Stop", .shortcut = .{ .key = .f5, .mods = .{ .shift = true } }, .enabled = app.building() },
+        .{ .name = "packages", .label = "Packages…", .shortcut = .{ .key = .p, .mods = .{ .ctrl = true, .shift = true } }, .enabled = app.project != null },
     });
 }
 
@@ -214,6 +226,9 @@ pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) !void {
     if (std.mem.startsWith(u8, name, "build_open_")) return app.openDiag(f, name["build_open_".len..]);
     if (eql(u8, name, "build") or eql(u8, name, "run")) return app.startJob(f, if (eql(u8, name, "run")) .run else .build);
     if (eql(u8, name, "stop")) return app.stopJob();
+    if (eql(u8, name, "packages")) app.pkg_open = app.project != null;
+    if (eql(u8, name, "pkg_add")) return app.addPackage(f);
+    if (std.mem.startsWith(u8, name, "pkg_remove_")) return app.removePackage(f, name["pkg_remove_".len..]);
     if (eql(u8, name, "build_cancel")) app.build_ask = false;
     if (eql(u8, name, "build_restart")) {
         app.build_ask = false;
@@ -303,7 +318,114 @@ fn pollJob(app: *App, f: *zui.Ui.Frame) void {
     const j = if (app.job) |*j| j else return;
     if (!j.running()) return;
     _ = j.poll(app.gpa, s, f.exits, &app.build_output);
-    if (j.running()) f.redrawIn(100) else if (j.failed()) app.bringForward(build_panel);
+    if (j.running()) f.redrawIn(100) else if (j.kind == .fetch) app.fetched(f) else if (j.failed()) app.bringForward(build_panel);
+}
+
+/// Why Add can't be pressed now, in words; "" when it can.
+fn whyNoAdd(app: *const App) []const u8 {
+    if (app.zig.usable() == null) return "Choose a Zig 0.17 in Preferences › Zig";
+    if (app.building()) return "Wait for what's running, or stop it";
+    return "";
+}
+
+/// Add: the name and URL checked, then `zig fetch --save` in the
+/// project's folder, `build.zig.zon` kept to put back.
+fn addPackage(app: *App, f: *zui.Ui.Frame) !void {
+    const p = if (app.project) |*p| p else return;
+    if (whyNoAdd(app).len > 0) return;
+    const s = f.sources orelse return;
+    const io = f.io orelse return;
+    app.pkg_status.clearRetainingCapacity();
+    const name = std.mem.trim(u8, app.pkg_name.items, " ");
+    const url = std.mem.trim(u8, app.pkg_url.items, " ");
+    var dir = std.Io.Dir.cwd().openDir(io, p.path, .{}) catch |e| return app.pkg_status.print(app.gpa, "The project's folder doesn't open ({t}).", .{e});
+    defer dir.close(io);
+    const zon = dir.readFileAlloc(io, "build.zig.zon", app.gpa, .limited(1024 * 1024)) catch |e| return app.pkg_status.print(app.gpa, "build.zig.zon doesn't read ({t}).", .{e});
+    var owned = true;
+    defer if (owned) app.gpa.free(zon);
+    if (packages.refusal(&p.manifest, zon, name) orelse packages.urlRefusal(url)) |why| return app.pkg_status.appendSlice(app.gpa, why);
+    var pin: toolchain.Pin = undefined;
+    const zig = app.zig.usableVerified(io, &pin) orelse return app.pkg_status.appendSlice(app.gpa, "The Zig chosen changed since it was allowed, so it wasn't run.");
+    const save = try std.fmt.allocPrint(f.arena, "--save={s}", .{name});
+    app.build_output.clearRetainingCapacity();
+    app.job = build_run.Job.startWith(s, io, .fetch, zig, p.path, &.{ "fetch", save, url }) catch |e| return app.pkg_status.print(app.gpa, "zig fetch couldn't start ({t}).", .{e});
+    app.pkg_adding.clearRetainingCapacity();
+    try app.pkg_adding.appendSlice(app.gpa, name);
+    if (app.pkg_before) |old| app.gpa.free(old);
+    app.pkg_before = zon;
+    owned = false;
+    try app.pkg_status.print(app.gpa, "Fetching {s}…", .{name});
+    f.redrawIn(1);
+}
+
+/// The fetch ended: named in the manifest and the build file made again,
+/// or `build.zig.zon` put back as it was and why said.
+fn fetched(app: *App, f: *zui.Ui.Frame) void {
+    if (app.pkg_adding.items.len == 0) return;
+    defer app.pkg_adding.clearRetainingCapacity();
+    const before = app.pkg_before orelse return;
+    defer {
+        app.gpa.free(before);
+        app.pkg_before = null;
+    }
+    const name = app.pkg_adding.items;
+    app.pkg_status.clearRetainingCapacity();
+    const p = if (app.project) |*p| p else return;
+    const io = f.io orelse return;
+    var dir = std.Io.Dir.cwd().openDir(io, p.path, .{}) catch return;
+    defer dir.close(io);
+    const now = dir.readFileAlloc(io, "build.zig.zon", app.gpa, .limited(1024 * 1024)) catch null;
+    defer if (now) |n| app.gpa.free(n);
+    const ok = app.job.?.status != null and app.job.?.status.? == .exited and app.job.?.status.?.exited == 0;
+    const hash = if (now) |n| packages.hashOf(n, name) else null;
+    const why: ?[]const u8 = if (!ok)
+        packages.zigError(app.build_output.items) orelse "zig fetch failed"
+    else if (hash == null)
+        "Zig didn't save it to build.zig.zon"
+    else if (packages.notAPackage(hash.?))
+        null
+    else
+        "";
+    if (why) |text| if (text.len == 0) {
+        // Fetched and saved: named in zui.zon, the build file again.
+        p.addPackage(name) catch |e| {
+            app.putBack(io, p.path, now, before);
+            app.pkg_status.print(app.gpa, "{s} couldn't be added: zui.zon not written ({t}).", .{ name, e }) catch {};
+            return;
+        };
+        var problem: Manifest.Problem = .{};
+        defer problem.deinit();
+        _ = build_file.regenerate(app.gpa, io, dir, &problem) catch |e| log.warn("the build file not written: {t}", .{e});
+        app.pkg_status.print(app.gpa, "Added {s}.", .{name}) catch {};
+        return;
+    };
+    app.putBack(io, p.path, now, before);
+    if (why) |text|
+        app.pkg_status.print(app.gpa, "{s} couldn't be added: {s}.", .{ name, text }) catch {}
+    else
+        app.pkg_status.print(app.gpa, "{s} isn't a Zig package (it has no build.zig.zon), so it wasn't added.", .{name}) catch {};
+}
+
+/// `build.zig.zon` as it was, when Zig changed it.
+fn putBack(app: *App, io: std.Io, path: []const u8, now: ?[]const u8, before: []const u8) void {
+    _ = app;
+    if (now) |n| if (std.mem.eql(u8, n, before)) return;
+    Project.writeAtomic(io, path, "build.zig.zon", before) catch |e| log.warn("build.zig.zon not put back: {t}", .{e});
+}
+
+/// Remove: out of zui.zon and build.zig.zon, the build file again.
+fn removePackage(app: *App, f: *zui.Ui.Frame, name: []const u8) !void {
+    const p = if (app.project) |*p| p else return;
+    const io = f.io orelse return;
+    if (app.building()) return;
+    app.pkg_status.clearRetainingCapacity();
+    p.removePackage(name) catch |e| return app.pkg_status.print(app.gpa, "{s} couldn't be removed ({t}).", .{ name, e });
+    var dir = std.Io.Dir.cwd().openDir(io, p.path, .{}) catch return;
+    defer dir.close(io);
+    var problem: Manifest.Problem = .{};
+    defer problem.deinit();
+    _ = build_file.regenerate(app.gpa, io, dir, &problem) catch |e| log.warn("the build file not written: {t}", .{e});
+    try app.pkg_status.print(app.gpa, "Removed {s}.", .{name});
 }
 
 /// A listed error clicked: its file opened (the desktop's app for it).
@@ -660,6 +782,7 @@ fn screen(app: *const App, ui: *Ui) void {
             .{ .label = "File", .items = &.{ .{ .action = &acts[15] }, .{ .action = &acts[0] }, .{ .action = &acts[1] }, .{ .action = &acts[2] } } },
             .{ .label = "Edit", .items = &.{ .{ .action = &acts[3] }, .{ .action = &acts[4] }, .{ .label = "", .separator = true }, .{ .action = &acts[16] } } },
             .{ .label = "View", .items = &.{ .{ .action = &acts[5] }, .{ .action = &acts[6] }, .{ .action = &acts[7] } } },
+            .{ .label = "Project", .items = &.{.{ .action = &acts[20] }} },
             .{ .label = "Run", .items = &.{ .{ .action = &acts[17] }, .{ .action = &acts[18] }, .{ .action = &acts[19] } } },
             .{ .label = "Help", .items = &.{.{ .action = &acts[8] }} },
         }).set(.label, "Menu").set(.width, .grow).set(.height, row_h),
@@ -677,6 +800,7 @@ fn screen(app: *const App, ui: *Ui) void {
         newProjectDialog(app, ui),
         ui.preferencesDialog(&pref_pages, .prefs_open, .prefs).mount(.{zigPage(app, ui)}),
         zigAskDialog(app, ui),
+        packagesDialog(app, ui),
         ui.dialog("Stop the Running Build?", .build_ask).set(.width, .fixed(400)).on(.close, .{ .action = "build_cancel" }).mount(.{
             ui.column().set(.padding, .all(.lg)).set(.gap, .md).set(.width, .grow).mount(.{
                 ui.label("A build or run is still going. Stop it and start again?").set(.wrap, true).set(.width, .grow),
@@ -763,6 +887,31 @@ fn panel(app: *const App, ui: *Ui, i: usize) Ui.Node {
         build_panel => buildPanel(app, ui),
         else => ui.label("No assets yet.").set(.role, .caption).node(),
     };
+}
+
+/// Project › Packages: what the project imports, each removable; a name
+/// and a URL to add one with `zig fetch`.
+fn packagesDialog(app: *const App, ui: *Ui) Ui.Node {
+    const list = ui.column().set(.gap, .xs).set(.width, .grow);
+    if (app.project) |p| {
+        if (p.manifest.packages.len == 0) _ = list.mount(.{ui.label("No packages yet.")});
+        for (p.manifest.packages) |q| _ = list.mount(.{ui.row().set(.gap, .sm).set(.width, .grow).set(.cross_align, .center).mount(.{
+            ui.label(q.dep).set(.width, .grow),
+            ui.button(ui.fmt("Remove {s}", .{q.dep})).set(.disabled, app.building()).on(.click, .{ .action = ui.fmt("pkg_remove_{s}", .{q.dep}) }),
+        })});
+    }
+    const why = whyNoAdd(app);
+    return ui.dialog("Packages", .pkg_open).set(.width, .fixed(520)).mount(.{
+        ui.column().set(.padding, .all(.lg)).set(.gap, .md).set(.width, .grow).mount(.{
+            list,
+            ui.textField("Name", .pkg_name).set(.width, .grow),
+            ui.textField("URL", .pkg_url).set(.placeholder, "https://… or git+https://…#tag").set(.width, .grow),
+            ui.row().set(.gap, .sm).set(.width, .grow).set(.cross_align, .center).mount(.{
+                ui.label(app.pkg_status.items).set(.wrap, true).set(.width, .grow),
+                ui.button("Add").set(.disabled, why.len > 0).set(.tooltip, why).on(.click, .{ .action = "pkg_add" }),
+            }),
+        }),
+    }).node();
 }
 
 /// The Build panel: Build, Run and Stop, how it stands, Zig's errors as

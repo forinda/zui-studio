@@ -738,3 +738,104 @@ test "Build checks the allowed Zig again just before it runs: changed, not run, 
     try settleUntil(&s, zigKnown);
     try testing.expect(s.app.zig_ask);
 }
+
+const zon_before =
+    \\.{
+    \\    .name = .testapp,
+    \\    .version = "0.0.0",
+    \\    .fingerprint = 0xb172b1a65a17e0d1,
+    \\    .minimum_zig_version = "0.17.0",
+    \\    .dependencies = .{
+    \\        .z_ui = .{ .path = "zui" },
+    \\    },
+    \\    .paths = .{""},
+    \\}
+    \\
+;
+
+fn fetchDone(a: *App) bool {
+    return a.pkg_adding.items.len == 0 and notBuilding(a);
+}
+
+/// A project in `t`'s "proj" built by the person's real Zig (from PATH),
+/// a package of its own in "greet", one that isn't a Zig package in "plain".
+fn packagesProject(t: *testing.TmpDir) !void {
+    try t.dir.createDirPath(testing.io, "proj");
+    try t.dir.writeFile(testing.io, .{ .sub_path = "proj/zui.zon", .data = Project.manifest_text });
+    try t.dir.writeFile(testing.io, .{ .sub_path = "proj/build.zig", .data = "pub fn build(_: *@import(\"std\").Build) void {}\n" });
+    try t.dir.writeFile(testing.io, .{ .sub_path = "proj/build.zig.zon", .data = zon_before });
+    try t.dir.createDirPath(testing.io, "greet");
+    try t.dir.writeFile(testing.io, .{ .sub_path = "greet/build.zig", .data = "const std = @import(\"std\");\npub fn build(b: *std.Build) void {\n    _ = b.addModule(\"greet\", .{ .root_source_file = b.path(\"greet.zig\") });\n}\n" });
+    try t.dir.writeFile(testing.io, .{ .sub_path = "greet/build.zig.zon", .data = ".{ .name = .greet, .version = \"0.0.0\", .fingerprint = 0x2df8175b2d9e2ffb, .paths = .{\"\"} }\n" });
+    try t.dir.writeFile(testing.io, .{ .sub_path = "greet/greet.zig", .data = "pub const hello = \"Hello\";\n" });
+    try t.dir.createDirPath(testing.io, "plain");
+    try t.dir.writeFile(testing.io, .{ .sub_path = "plain/a.txt", .data = "x\n" });
+}
+
+fn addPackage(s: *Studio, name: []const u8, url: []const u8) !void {
+    s.app.pkg_name.clearRetainingCapacity();
+    try s.app.pkg_name.appendSlice(gpa, name);
+    s.app.pkg_url.clearRetainingCapacity();
+    try s.app.pkg_url.appendSlice(gpa, url);
+    _ = try s.window();
+    try s.run();
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Add" }));
+    try s.run();
+}
+
+test "Project › Packages: a package fetched by Zig is named in both files; one that fails leaves them as they were; removed, both are as before" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try packagesProject(&t);
+    const path_env = std.process.Environ.getAlloc(testing.environ, gpa, "PATH") catch return error.SkipZigTest;
+    defer gpa.free(path_env);
+    var s = try studioIn(&t, path_env);
+    defer s.deinit();
+    defer s.app.closeProject();
+    var b: [3][256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&b[0], ".zig-cache/tmp/{s}/proj", .{t.sub_path});
+    try s.app.openProject(gpa, testing.io, path, null);
+    try settleUntil(&s, zigKnown);
+    if (s.app.zig.usable() == null) return error.SkipZigTest;
+    var rb: [2][4096]u8 = undefined;
+    const zui_before = try gpa.dupe(u8, try t.dir.readFile(testing.io, "proj/zui.zon", &rb[0]));
+    defer gpa.free(zui_before);
+    zui.testing.press(try s.window(), .p, .{ .ctrl = true, .shift = true });
+    try s.run();
+    _ = try s.find(.{ .role = .dialog, .label = "Packages" });
+    // Refused before anything runs.
+    try addPackage(&s, "my-pkg", "/x");
+    try testing.expect(s.app.job == null);
+    try testing.expect(std.mem.indexOf(u8, s.app.pkg_status.items, "identifier") != null);
+    try addPackage(&s, "z_ui", "/x");
+    try testing.expect(s.app.job == null);
+    // Fails: no such place; not a Zig package. Both files as they were.
+    var whole: [2][std.fs.max_path_bytes]u8 = undefined;
+    const greet = whole[0][0..try t.dir.realPathFile(testing.io, "greet", &whole[0])];
+    const plain = whole[1][0..try t.dir.realPathFile(testing.io, "plain", &whole[1])];
+    try addPackage(&s, "nope", try std.fmt.bufPrint(&b[1], "{s}/missing", .{greet}));
+    try settleUntil(&s, fetchDone);
+    try testing.expect(std.mem.indexOf(u8, s.app.pkg_status.items, "couldn't be added") != null);
+    try testing.expectEqualStrings(zon_before, try t.dir.readFile(testing.io, "proj/build.zig.zon", &rb[1]));
+    try addPackage(&s, "plain", plain);
+    try settleUntil(&s, fetchDone);
+    try testing.expect(std.mem.indexOf(u8, s.app.pkg_status.items, "isn't a Zig package") != null);
+    try testing.expectEqualStrings(zon_before, try t.dir.readFile(testing.io, "proj/build.zig.zon", &rb[1]));
+    try testing.expectEqualStrings(zui_before, try t.dir.readFile(testing.io, "proj/zui.zon", &rb[0]));
+    // Added: in both files and the build file.
+    try addPackage(&s, "greet", greet);
+    try settleUntil(&s, fetchDone);
+    try testing.expect(std.mem.indexOf(u8, try t.dir.readFile(testing.io, "proj/build.zig.zon", &rb[1]), ".greet = .{") != null);
+    try testing.expectEqualStrings("greet", s.app.project.?.manifest.packages[0].dep);
+    var gb: [16 * 1024]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try t.dir.readFile(testing.io, "proj/build/zui_project.zig", &gb), "b.dependency(\"greet\"") != null);
+    _ = try s.find(.{ .role = .button, .label = "Remove greet" });
+    var audit = try zui.testing.audit(gpa, .fromUi(&s.ui, s.win.?.bitmap()));
+    defer audit.deinit();
+    try audit.expectAccessible(.{});
+    // Removed: both byte for byte as before.
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Remove greet" }));
+    try s.run();
+    try testing.expectEqualStrings(zon_before, try t.dir.readFile(testing.io, "proj/build.zig.zon", &rb[1]));
+    try testing.expectEqualStrings(zui_before, try t.dir.readFile(testing.io, "proj/zui.zon", &rb[0]));
+}

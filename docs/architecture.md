@@ -257,3 +257,22 @@ save. Opening the project already open saves the studio's state for it first, so
 
 - The Build panel's look; error-line parsing beyond `file:line:col: error:`.
 - Whether Add Package can also take a local path (`.path` dependencies).
+
+### Packages
+
+Project › Packages… (Ctrl+Shift+P) lists the project's packages, each with a Remove button, and adds one from a
+name and a URL. The name is refused before anything runs when it isn't a Zig identifier, is the studio's or zui's
+own (`zui`, `project`, `z_ui`), or a package or dependency of that name is there; the URL when it's empty, has
+spaces or control characters, or starts with `-`. Then `zig fetch --save=<name> <url>` runs with the chosen Zig
+(checked again first) in the project's folder as a Build does, its output in the Build panel; the download, the
+hash and the cache are Zig's. When it succeeds and the hash it saved is a package's (not `N-V-__`, which is what
+Zig gives something without a `build.zig.zon`), `zui.zon` gets `.{ .dep = name, .module = name }` and the build file
+is made again; otherwise `build.zig.zon` is put back as it was (kept in memory before the fetch) and Zig's own error
+is said. Both files are edited as text, not written again from what was read, so the person's formatting stays:
+removing a package takes its entry (or the `.packages` line with its last entry) out of `zui.zon` and its
+dependency's lines out of `build.zig.zon`, leaving both as they were before it was added.
+
+Limits: the module is named as the package (another name is an edit of `zui.zon`); a URL is passed to Zig as
+typed, so a `file://` URL or a local path works too; what Zig put under the project's `zig-pkg/` for a refused
+fetch stays there.
+

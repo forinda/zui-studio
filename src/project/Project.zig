@@ -11,6 +11,7 @@
 const std = @import("std");
 const zui = @import("zui");
 const Manifest = @import("Manifest.zig");
+const packages = @import("packages.zig");
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.project);
 
@@ -170,6 +171,54 @@ pub fn setZig(p: *Project, path: []const u8) !void {
     try p.saveManifest();
 }
 
+/// Names package `name` (its dependency and module both) in `zui.zon`,
+/// edited as text (the person's formatting kept), read back and checked
+/// before it's written.
+pub fn addPackage(p: *Project, name: []const u8) !void {
+    const text = try p.readManifestText();
+    defer p.gpa.free(text);
+    const new = try packages.withPackage(p.gpa, text, name);
+    defer p.gpa.free(new);
+    try p.replaceManifest(new);
+}
+
+/// Takes package `name` out of `zui.zon` and its dependency out of
+/// `build.zig.zon`, both as text.
+pub fn removePackage(p: *Project, name: []const u8) !void {
+    const text = try p.readManifestText();
+    defer p.gpa.free(text);
+    var dir = try std.Io.Dir.cwd().openDir(p.io, p.path, .{});
+    defer dir.close(p.io);
+    const zon = dir.readFileAlloc(p.io, "build.zig.zon", p.gpa, .limited(1024 * 1024)) catch |e| switch (e) {
+        error.FileNotFound => null,
+        else => return e,
+    };
+    defer if (zon) |z| p.gpa.free(z);
+    const without = if (zon) |z| try packages.withoutDependency(p.gpa, z, name) else null;
+    defer if (without) |w| p.gpa.free(w);
+    if (try packages.withoutPackage(p.gpa, text, name)) |new| {
+        defer p.gpa.free(new);
+        try p.replaceManifest(new);
+    }
+    if (without) |w| try writeAtomic(p.io, p.path, "build.zig.zon", w);
+}
+
+fn readManifestText(p: *Project) ![]u8 {
+    var dir = try std.Io.Dir.cwd().openDir(p.io, p.path, .{});
+    defer dir.close(p.io);
+    return dir.readFileAlloc(p.io, "zui.zon", p.gpa, .limited(Manifest.max_bytes));
+}
+
+/// `text` as the manifest: read (refused: nothing changes), written,
+/// then taken.
+fn replaceManifest(p: *Project, text: []const u8) !void {
+    var m = try Manifest.load(p.gpa, text, null);
+    errdefer m.deinit();
+    try writeAtomic(p.io, p.path, "zui.zon", text);
+    p.manifest.deinit();
+    p.manifest = m;
+}
+
 /// Replaces the stored layout text with `text`.
 pub fn setLayout(p: *Project, text: []const u8) !void {
     p.state.value.layout.clearRetainingCapacity();
@@ -178,7 +227,7 @@ pub fn setLayout(p: *Project, text: []const u8) !void {
 
 const testing = std.testing;
 
-const manifest_text =
+pub const manifest_text =
     \\.{
     \\    .format = 1,
     \\    .id = "org.example.notes",

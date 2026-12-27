@@ -17,11 +17,14 @@ const log = std.log.scoped(.build);
 pub const Kind = enum {
     build,
     run,
+    /// `zig fetch --save=<name> <url>`: a package added.
+    fetch,
 
     pub fn words(k: Kind) []const u8 {
         return switch (k) {
             .build => "Build",
             .run => "Run",
+            .fetch => "Adding the package",
         };
     }
 };
@@ -71,14 +74,28 @@ pub const Job = struct {
 
     /// Starts `zig build` (`run`: `zig build run`) in `dir` with `zig`.
     pub fn start(s: *Sources, io: std.Io, kind: Kind, zig_path: []const u8, dir: []const u8) Sources.SpawnError!Job {
+        return startWith(s, io, kind, zig_path, dir, &.{});
+    }
+
+    /// `start`, `args` after `zig` in place of `build`/`build run` (a fetch's).
+    pub fn startWith(s: *Sources, io: std.Io, kind: Kind, zig_path: []const u8, dir: []const u8, args: []const []const u8) Sources.SpawnError!Job {
         // A path from here, made whole: the shell runs it from `dir`.
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const zig = if (std.mem.indexOfScalar(u8, zig_path, '/') != null and !std.fs.path.isAbsolute(zig_path))
             buf[0 .. std.Io.Dir.cwd().realPathFile(io, zig_path, &buf) catch return error.SpawnFailed]
         else
             zig_path;
-        const run_argv = [_][]const u8{ "/bin/sh", "-c", script, "sh", dir, zig, "build", "run" };
-        const argv = if (kind == .run) run_argv[0..] else run_argv[0 .. run_argv.len - 1];
+        var all: [12][]const u8 = undefined;
+        const head = [_][]const u8{ "/bin/sh", "-c", script, "sh", dir, zig };
+        @memcpy(all[0..head.len], &head);
+        const rest: []const []const u8 = switch (kind) {
+            .build => &.{"build"},
+            .run => &.{ "build", "run" },
+            .fetch => args,
+        };
+        if (rest.len > all.len - head.len) return error.SpawnFailed;
+        @memcpy(all[head.len..][0..rest.len], rest);
+        const argv = all[0 .. head.len + rest.len];
         return .{ .kind = kind, .proc = try s.spawn(io, argv, .{ .stdin = .ignore, .stdout = .pipe, .stderr = .pipe }) };
     }
 
@@ -164,12 +181,20 @@ pub const Job = struct {
 
     /// How it stands, in words.
     pub fn say(j: *const Job, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        const verb = if (j.kind == .build) "Building" else "Running";
+        const verb = switch (j.kind) {
+            .build => "Building",
+            .run => "Running",
+            .fetch => "Fetching the package",
+        };
         if (j.proc != null) return w.print("{s}…", .{verb});
         if (j.stopped) return w.writeAll("Stopped.");
         switch (j.status orelse return) {
             .exited => |code| if (code == 0)
-                try w.writeAll(if (j.kind == .build) "Built." else "The app ended.")
+                try w.writeAll(switch (j.kind) {
+                    .build => "Built.",
+                    .run => "The app ended.",
+                    .fetch => "Fetched.",
+                })
             else
                 try w.print("{s} failed (exit status {d}).", .{ j.kind.words(), code }),
             .signal => |sig| try w.print("{s} ended by signal {d}.", .{ j.kind.words(), sig }),
