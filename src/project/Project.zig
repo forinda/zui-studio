@@ -180,6 +180,10 @@ pub fn saveManifest(p: *Project) !void {
     var out: std.Io.Writer.Allocating = .init(p.gpa);
     defer out.deinit();
     try p.manifest.write(&out.writer);
+    // Only what the studio reads back: a project it can't open again
+    // is never written.
+    var check = Manifest.load(p.gpa, out.written(), null) catch |e| return if (e == error.OutOfMemory) e else error.Invalid;
+    check.deinit();
     try writeAtomic(p.io, p.path, "zui.zon", out.written());
 }
 
@@ -228,11 +232,30 @@ pub fn removePackage(p: *Project, name: []const u8) !void {
     if (zon) |z| if (!packages.readable(z)) return error.Unreadable;
     const without = if (zon) |z| try packages.withoutDependency(p.gpa, z, name) else null;
     defer if (without) |w| p.gpa.free(w);
-    if (try packages.withoutPackage(p.gpa, text, name)) |new| {
-        defer p.gpa.free(new);
-        try p.replaceManifest(new);
+    const new = try packages.withoutPackage(p.gpa, text, name);
+    defer if (new) |n| p.gpa.free(n);
+    // Both read and checked before either is written; the second failing
+    // puts the first back.
+    var m: ?Manifest = if (new) |n| try Manifest.load(p.gpa, n, null) else null;
+    errdefer if (m) |*mm| mm.deinit();
+    if (new) |n| try writeAtomic(p.io, p.path, "zui.zon", n);
+    if (without) |w| writeZon(p.io, p.path, w) catch |e| {
+        if (new != null) writeAtomic(p.io, p.path, "zui.zon", text) catch |e2| log.warn("zui.zon not put back: {t}", .{e2});
+        return e;
+    };
+    if (m) |mm| {
+        p.manifest.deinit();
+        p.manifest = mm;
+        m = null;
     }
-    if (without) |w| try writeAtomic(p.io, p.path, "build.zig.zon", w);
+}
+
+/// Test-only: the next `build.zig.zon` write fails.
+pub var test_fail_build_zon = false;
+
+fn writeZon(io: std.Io, path: []const u8, bytes: []const u8) !void {
+    if (@import("builtin").is_test and test_fail_build_zon) return error.AccessDenied;
+    try writeAtomic(io, path, "build.zig.zon", bytes);
 }
 
 fn readManifestText(p: *Project) ![]u8 {
@@ -475,4 +498,50 @@ fn countIn(t: *std.testing.TmpDir, sub: []const u8) !usize {
     var n: usize = 0;
     while (try it.next(testing.io)) |_| n += 1;
     return n;
+}
+
+test "a Zig path the manifest couldn't read back isn't saved; empty still clears it" {
+    var t = testing.tmpDir(.{});
+    defer t.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try testProject(&t, &buf);
+    var p = try open(testing.allocator, testing.io, path, null);
+    defer p.close();
+    const long = try testing.allocator.alloc(u8, Manifest.max_path + 1);
+    defer testing.allocator.free(long);
+    @memset(long, 'a');
+    try testing.expectError(error.Invalid, p.setZig(long));
+    try testing.expect(p.manifest.zig == null);
+    var b2: [512]u8 = undefined;
+    try testing.expectEqualStrings(manifest_text, try t.dir.readFile(testing.io, "zui.zon", &b2));
+    try testing.expectError(error.Invalid, p.setZig("bad\x01"));
+    try p.setZig("/opt/zig/zig");
+    try p.setZig("");
+    try testing.expect(p.manifest.zig == null);
+    // The project still opens.
+    var again = try open(testing.allocator, testing.io, path, null);
+    again.close();
+}
+
+test "a package removal whose build.zig.zon can't be written leaves both files as they were" {
+    var t = testing.tmpDir(.{});
+    defer t.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try testProject(&t, &buf);
+    const named = ".{ .format = 1, .id = \"org.example.notes\", .name = \"Notes\", .windows = .{ .main = .{ .screen = \"screens/main.zon\" } }, .packages = .{.{ .dep = \"greet\", .module = \"greet\" }} }\n";
+    try t.dir.writeFile(testing.io, .{ .sub_path = "zui.zon", .data = named });
+    const zon = ".{ .name = .notes, .dependencies = .{ .greet = .{ .path = \"g\" } } }\n";
+    try t.dir.writeFile(testing.io, .{ .sub_path = "build.zig.zon", .data = zon });
+    var p = try open(testing.allocator, testing.io, path, null);
+    defer p.close();
+    test_fail_build_zon = true;
+    defer test_fail_build_zon = false;
+    try testing.expectError(error.AccessDenied, p.removePackage("greet"));
+    var b2: [512]u8 = undefined;
+    try testing.expectEqualStrings(named, try t.dir.readFile(testing.io, "zui.zon", &b2));
+    try testing.expectEqualStrings(zon, try t.dir.readFile(testing.io, "build.zig.zon", &b2));
+    try testing.expectEqual(@as(usize, 1), p.manifest.packages.len);
+    test_fail_build_zon = false;
+    try p.removePackage("greet");
+    try testing.expectEqual(@as(usize, 0), p.manifest.packages.len);
 }
