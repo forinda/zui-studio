@@ -301,14 +301,30 @@ pub const Probe = struct {
             }
             const proc = p.proc.?;
             const path = p.queue.items[p.next - 1];
-            p.read(s, proc);
+            // The deadline first, then a bounded read.
+            if (now_ms - p.started_ms >= p.limit_ms) {
+                s.kill(proc);
+                p.proc = null;
+                p.met(.{ .path = path, .problem = .hung });
+                continue;
+            }
+            if (!p.read(s, proc)) {
+                s.kill(proc);
+                p.proc = null;
+                p.met(.{ .path = path, .problem = .garbage });
+                continue;
+            }
             const status: ?Sources.Status = for (exits) |e| {
                 if (e.process == proc) break e.status;
             } else null;
             if (status) |st| {
-                p.read(s, proc);
+                const fits = p.read(s, proc);
                 s.kill(proc);
                 p.proc = null;
+                if (!fits) {
+                    p.met(.{ .path = path, .problem = .garbage });
+                    continue;
+                }
                 switch (st) {
                     .exited => |code| if (code != 0) {
                         p.met(.{ .path = path, .problem = .{ .failed = code } });
@@ -328,20 +344,15 @@ pub const Probe = struct {
                 }
                 continue;
             }
-            if (now_ms - p.started_ms >= p.limit_ms) {
-                s.kill(proc);
-                p.proc = null;
-                p.met(.{ .path = path, .problem = .hung });
-                continue;
-            }
             return @min(50, p.started_ms + p.limit_ms - now_ms);
         }
         return null;
     }
 
-    fn read(p: *Probe, s: *Sources, proc: Sources.Process) void {
-        const fd = (s.pipes(proc) orelse return).stdout;
-        readInto(fd, &p.out, &p.out_len);
+    /// Reads its output; false when it's past `max_output` (garbage).
+    fn read(p: *Probe, s: *Sources, proc: Sources.Process) bool {
+        const fd = (s.pipes(proc) orelse return true).stdout;
+        return !readInto(fd, &p.out, &p.out_len);
     }
 
     fn met(p: *Probe, f: Found) void {
@@ -354,17 +365,19 @@ pub const Probe = struct {
     }
 };
 
-/// Reads what `fd` (nonblocking) holds now into `buf` past `len.*`;
-/// what doesn't fit is read and dropped.
-pub fn readInto(fd: i32, buf: []u8, len: *usize) void {
-    if (fd < 0) return;
-    var spill: [512]u8 = undefined;
-    while (true) {
-        const room = if (len.* < buf.len) buf[len.*..] else &spill;
-        const n = std.posix.read(fd, room) catch return;
-        if (n == 0) return;
-        if (len.* < buf.len) len.* += n;
+/// Reads what `fd` (nonblocking) holds now into `buf` past `len.*`, at
+/// most the room left and one byte more: true when there was more than
+/// fits (the output is past its bound).
+pub fn readInto(fd: i32, buf: []u8, len: *usize) bool {
+    if (fd < 0) return false;
+    while (len.* < buf.len) {
+        const n = std.posix.read(fd, buf[len.*..]) catch return false;
+        if (n == 0) return false;
+        len.* += n;
     }
+    var one: [1]u8 = undefined;
+    const n = std.posix.read(fd, &one) catch return false;
+    return n > 0;
 }
 
 const testing = std.testing;
@@ -502,6 +515,21 @@ test "the project's minimum is the probe's own copy: the text it came from may b
     testing.allocator.free(text);
     try settle(&p, &s);
     try testing.expectEqualStrings("dev.5", p.result.?.problem.?.older_than_project.pre.?);
+}
+
+test "a zig that never stops printing is garbage, stopped at once; a poll reads a bounded amount" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try fakeZig(&t, "spews/zig", "exec yes 0.17.0");
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    var p: Probe = .init(testing.allocator);
+    defer p.deinit(&s);
+    var b: [128]u8 = undefined;
+    try p.start(&s, testing.io, .{ .global = try tmpPath(&t, &b, "spews/zig") }, .{}, null);
+    try settle(&p, &s);
+    try testing.expectEqual(Problem.garbage, p.result.?.problem.?);
+    try testing.expect(p.proc == null);
 }
 
 test "a probe of what's found passes over the wrong versions to a usable one" {
