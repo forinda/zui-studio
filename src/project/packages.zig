@@ -56,7 +56,7 @@ fn dependencySpan(zon: []const u8, name: []const u8) ?[2]usize {
     var dbuf: [2]Ast.Node.Index = undefined;
     const deps = p.tree.fullStructInit(&dbuf, f) orelse return null;
     for (deps.ast.fields) |d| {
-        if (p.tree.firstToken(d) < 3 or !std.mem.eql(u8, fieldName(&p.tree, d), name)) continue;
+        if (p.tree.firstToken(d) < 3 or !tokenIs(fieldName(&p.tree, d), name)) continue;
         return p.lineOf(zon, d);
     }
     return null;
@@ -64,6 +64,17 @@ fn dependencySpan(zon: []const u8, name: []const u8) ?[2]usize {
 
 fn fieldName(tree: *const Ast, value: Ast.Node.Index) []const u8 {
     return tree.tokenSlice(tree.firstToken(value) - 2);
+}
+
+/// Whether `tok` (an identifier, an `@"..."` one or a string literal)
+/// is `name` once decoded, as Zig reads it.
+fn tokenIs(tok: []const u8, name: []const u8) bool {
+    const t = if (tok.len > 0 and tok[0] == '@') tok[1..] else tok;
+    if (t.len == 0 or t[0] != '"') return std.mem.eql(u8, t, name);
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    const r = std.zig.string_literal.parseWrite(&w, t) catch return false;
+    return r == .success and std.mem.eql(u8, w.buffered(), name);
 }
 
 /// `zon` without dependency `name` (the caller frees); null when it
@@ -119,7 +130,7 @@ const Parsed = struct {
     fn field(p: *const Parsed, name: []const u8) ?Ast.Node.Index {
         var sbuf: [2]Ast.Node.Index = undefined;
         const top = p.tree.fullStructInit(&sbuf, p.tree.rootDecls()[0]) orelse return null;
-        for (top.ast.fields) |f| if (p.tree.firstToken(f) >= 2 and std.mem.eql(u8, fieldName(&p.tree, f), name)) return f;
+        for (top.ast.fields) |f| if (p.tree.firstToken(f) >= 2 and tokenIs(fieldName(&p.tree, f), name)) return f;
         return null;
     }
 
@@ -128,12 +139,19 @@ const Parsed = struct {
         return p.tree.tokenStart(last) + p.tree.tokenSlice(last).len;
     }
 
+    /// The comma token right after `node`, if any: its start and end.
+    fn commaAfter(p: *const Parsed, node: Ast.Node.Index) ?[2]usize {
+        const next = p.tree.lastToken(node) + 1;
+        if (next >= p.tree.tokens.len or p.tree.tokenTag(next) != .comma) return null;
+        const at = p.tree.tokenStart(next);
+        return .{ at, at + 1 };
+    }
+
     /// A field's line: from its line's start to past its comma and newline.
     fn lineOf(p: *const Parsed, text: []const u8, value: Ast.Node.Index) [2]usize {
         var start: usize = p.tree.tokenStart(p.tree.firstToken(value) - 3);
         while (start > 0 and (text[start - 1] == ' ' or text[start - 1] == '\t')) start -= 1;
-        var e = p.end(value);
-        if (e < text.len and text[e] == ',') e += 1;
+        var e = if (p.commaAfter(value)) |c| c[1] else p.end(value);
         while (e < text.len and (text[e] == ' ' or text[e] == '\t')) e += 1;
         if (e < text.len and text[e] == '\n') e += 1;
         return .{ start, e };
@@ -153,30 +171,59 @@ pub fn withPackage(gpa: std.mem.Allocator, text: []const u8, name: []const u8) !
     const p = try gpa.create(Parsed);
     defer gpa.destroy(p);
     if (!p.init(text)) return error.Invalid;
-    var eb: [2 * Manifest.max_name + 40]u8 = undefined;
+    var eb: [2 * (2 * Manifest.max_name + 40)]u8 = undefined;
     const e = entry(&eb, name);
     if (p.field("packages")) |v| {
         var abuf: [2]Ast.Node.Index = undefined;
-        const items = p.tree.fullArrayInit(&abuf, v) orelse return error.Invalid;
-        if (items.ast.elements.len == 0) return error.Invalid;
-        const at = p.end(items.ast.elements[items.ast.elements.len - 1]);
-        return std.mem.concat(gpa, u8, &.{ text[0..at], ", ", e, text[at..] });
+        if (p.tree.fullArrayInit(&abuf, v)) |items| if (items.ast.elements.len > 0) {
+            const at = p.end(items.ast.elements[items.ast.elements.len - 1]);
+            return std.mem.concat(gpa, u8, &.{ text[0..at], ", ", e, text[at..] });
+        };
+        // `.{}`: the first entry between its braces.
+        var sbuf: [2]Ast.Node.Index = undefined;
+        const empty = p.tree.fullStructInit(&sbuf, v) orelse return error.Invalid;
+        if (empty.ast.fields.len != 0) return error.Invalid;
+        const brace = p.tree.firstToken(v) + 1;
+        if (p.tree.tokenTag(brace) != .l_brace) return error.Invalid;
+        const at = p.tree.tokenStart(brace) + 1;
+        const close = p.tree.tokenStart(p.tree.lastToken(v));
+        return std.mem.concat(gpa, u8, &.{ text[0..at], e, text[close..] });
     }
     const root = p.tree.rootDecls()[0];
+    var rbuf: [2]Ast.Node.Index = undefined;
+    const top = p.tree.fullStructInit(&rbuf, root) orelse return error.Invalid;
     const close = p.tree.tokenStart(p.tree.lastToken(root));
     var line = close;
     while (line > 0 and text[line - 1] != '\n') line -= 1;
-    // The closing brace on a line of its own: the new field before it.
-    if (std.mem.trim(u8, text[line..close], " \t").len != 0) return error.Invalid;
-    return std.mem.concat(gpa, u8, &.{ text[0..line], "    .packages = .{", e, "},\n", text[line..] });
+    const field = std.fmt.bufPrint(eb[e.len..], ".packages = .{{{s}}}", .{e}) catch return error.Invalid;
+    const fields = top.ast.fields;
+    const last: ?Ast.Node.Index = if (fields.len > 0) fields[fields.len - 1] else null;
+    const comma = if (last) |l| p.commaAfter(l) else null;
+    // The closing brace on a line of its own: a line before it.
+    if (std.mem.trim(u8, text[line..close], " \t").len == 0) {
+        if (last != null and comma == null) {
+            const at = p.end(last.?);
+            return std.mem.concat(gpa, u8, &.{ text[0..at], ",", text[at..line], "    ", field, ",\n", text[line..] });
+        }
+        return std.mem.concat(gpa, u8, &.{ text[0..line], "    ", field, ",\n", text[line..] });
+    }
+    // On one line: after the last field (and its comma), else after `{`.
+    if (comma) |c| return std.mem.concat(gpa, u8, &.{ text[0..c[1]], " ", field, ",", text[c[1]..] });
+    if (last) |l| {
+        const at = p.end(l);
+        return std.mem.concat(gpa, u8, &.{ text[0..at], ", ", field, text[at..] });
+    }
+    const at = p.tree.tokenStart(p.tree.firstToken(root) + 1) + 1;
+    return std.mem.concat(gpa, u8, &.{ text[0..at], " ", field, " ", text[close..] });
 }
 
 /// zui.zon's `text` without package `name` (by its dependency); the
-/// `.packages` line gone with its last entry. Null when it has none.
+/// `.packages` line gone with its last entry. Null when it has none;
+/// `Unreadable` when the studio can't parse it.
 pub fn withoutPackage(gpa: std.mem.Allocator, text: []const u8, name: []const u8) !?[]u8 {
     const p = try gpa.create(Parsed);
     defer gpa.destroy(p);
-    if (!p.init(text)) return null;
+    if (!p.init(text)) return error.Unreadable;
     const v = p.field("packages") orelse return null;
     var abuf: [2]Ast.Node.Index = undefined;
     const items = p.tree.fullArrayInit(&abuf, v) orelse return null;
@@ -185,20 +232,36 @@ pub fn withoutPackage(gpa: std.mem.Allocator, text: []const u8, name: []const u8
         var sbuf: [2]Ast.Node.Index = undefined;
         const st = p.tree.fullStructInit(&sbuf, el) orelse continue;
         const dep = for (st.ast.fields) |f| {
-            if (p.tree.firstToken(f) >= 2 and std.mem.eql(u8, fieldName(&p.tree, f), "dep")) break p.tree.tokenSlice(p.tree.firstToken(f));
+            if (p.tree.firstToken(f) >= 2 and tokenIs(fieldName(&p.tree, f), "dep")) break p.tree.tokenSlice(p.tree.firstToken(f));
         } else continue;
-        if (dep.len < 2 or !std.mem.eql(u8, dep[1 .. dep.len - 1], name)) continue;
+        if (dep.len < 2 or dep[0] != '"' or !tokenIs(dep, name)) continue;
         if (els.len == 1) {
             const span = p.lineOf(text, v);
             return try std.mem.concat(gpa, u8, &.{ text[0..span[0]], text[span[1]..] });
         }
-        // From the end of the one before to its end; the first, from its
-        // start to the start of the next.
-        const span: [2]usize = if (k > 0)
-            .{ p.end(els[k - 1]), p.end(el) }
-        else
-            .{ p.tree.tokenStart(p.tree.firstToken(el)), p.tree.tokenStart(p.tree.firstToken(els[1])) };
-        return try std.mem.concat(gpa, u8, &.{ text[0..span[0]], text[span[1]..] });
+        // The entry and one separator, the comments of those beside it kept.
+        const first = p.tree.tokenStart(p.tree.firstToken(el));
+        var ls = first;
+        while (ls > 0 and (text[ls - 1] == ' ' or text[ls - 1] == '\t')) ls -= 1;
+        const own_line = ls == 0 or text[ls - 1] == '\n';
+        if (p.commaAfter(el)) |c| {
+            // It and its comma (on its own line: the line, its comment too).
+            var e = c[1];
+            while (e < text.len and (text[e] == ' ' or text[e] == '\t')) e += 1;
+            if (own_line and (e >= text.len or text[e] == '\n' or std.mem.startsWith(u8, text[e..], "//"))) {
+                while (e < text.len and text[e] != '\n') e += 1;
+                if (e < text.len) e += 1;
+                return try std.mem.concat(gpa, u8, &.{ text[0..ls], text[e..] });
+            }
+            return try std.mem.concat(gpa, u8, &.{ text[0..first], text[e..] });
+        }
+        // The last, with no comma: the one before's comma goes instead.
+        const prev = p.commaAfter(els[k - 1]) orelse return error.Unreadable;
+        var e = p.end(el);
+        if (!own_line) return try std.mem.concat(gpa, u8, &.{ text[0..prev[0]], text[e..] });
+        while (e < text.len and (text[e] == ' ' or text[e] == '\t')) e += 1;
+        if (e < text.len and text[e] == '\n') e += 1;
+        return try std.mem.concat(gpa, u8, &.{ text[0..prev[0]], text[prev[1]..ls], text[e..] });
     }
     return null;
 }
@@ -318,7 +381,7 @@ test "a package named in zui.zon as text, the person's formatting kept; taken ou
     var i: usize = 0;
     while (i <= two.len) : (i += 1) {
         if (withPackage(testing.allocator, two[0..i], "x")) |o| testing.allocator.free(o) else |_| {}
-        if (try withoutPackage(testing.allocator, two[0..i], "greet")) |o| testing.allocator.free(o);
+        if (withoutPackage(testing.allocator, two[0..i], "greet") catch null) |o| testing.allocator.free(o);
     }
 }
 
@@ -336,7 +399,7 @@ test "a build.zig.zon nested past the bound, or with tokens ZON doesn't use, isn
     try testing.expect(hashOf(deep, "hello") == null);
     try testing.expect(try withoutDependency(testing.allocator, deep, "hello") == null);
     try testing.expectError(error.Invalid, withPackage(testing.allocator, deep, "greet"));
-    try testing.expect(try withoutPackage(testing.allocator, deep, "hello") == null);
+    try testing.expectError(error.Unreadable, withoutPackage(testing.allocator, deep, "hello"));
     const hostile =
         \\.{
         \\    .name = .testapp,
@@ -361,4 +424,117 @@ test "a build.zig.zon the studio won't parse refuses a new package, said" {
     var m = try Manifest.load(testing.allocator, ".{ .format = 1, .id = \"org.a.b\", .name = \"N\", .windows = .{ .main = .{ .screen = \"s.zon\" } } }", null);
     defer m.deinit();
     try testing.expectEqualStrings(unreadable_words, refusal(&m, ".{ .x = 1 + 2 }", "sqlite").?);
+}
+
+test "names written escaped or quoted are the names they decode to" {
+    const quoted =
+        \\.{
+        \\    .name = .testapp,
+        \\    .dependencies = .{
+        \\        .@"greet" = .{ .url = "u", .hash = "h" },
+        \\    },
+        \\}
+        \\
+    ;
+    try testing.expectEqualStrings("h", hashOf(quoted, "greet").?);
+    const out = (try withoutDependency(testing.allocator, quoted, "greet")).?;
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "greet") == null);
+    var m = try Manifest.load(testing.allocator, ".{ .format = 1, .id = \"org.a.b\", .name = \"N\", .windows = .{ .main = .{ .screen = \"s.zon\" } } }", null);
+    defer m.deinit();
+    try testing.expect(refusal(&m, quoted, "greet") != null);
+    const escaped = ".{ .format = 1, .name = \"N\", .packages = .{.{ .dep = \"\\x67reet\", .module = \"greet\" }} }";
+    const back = (try withoutPackage(testing.allocator, escaped, "greet")).?;
+    defer testing.allocator.free(back);
+    try testing.expect(std.mem.indexOf(u8, back, "packages") == null);
+}
+
+test "a dependency's comma after a space is taken out with it" {
+    const spaced =
+        \\.{
+        \\    .name = .testapp,
+        \\    .dependencies = .{
+        \\        .z_ui = .{ .path = "x" },
+        \\        .hello = .{ .path = "y" } ,
+        \\    },
+        \\}
+        \\
+    ;
+    const out = (try withoutDependency(testing.allocator, spaced, "hello")).?;
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings(
+        \\.{
+        \\    .name = .testapp,
+        \\    .dependencies = .{
+        \\        .z_ui = .{ .path = "x" },
+        \\    },
+        \\}
+        \\
+    , out);
+}
+
+test "a package added to an empty list, a one-line manifest, and after a last field without a comma" {
+    const cases = [_][2][]const u8{
+        .{ ".{ .format = 1, .name = \"N\", .packages = .{} }", ".{ .format = 1, .name = \"N\", .packages = .{.{ .dep = \"greet\", .module = \"greet\" }} }" },
+        .{ ".{ .format = 1, .name = \"N\" }", ".{ .format = 1, .name = \"N\", .packages = .{.{ .dep = \"greet\", .module = \"greet\" }} }" },
+        .{ ".{ .format = 1, .name = \"N\", }", ".{ .format = 1, .name = \"N\", .packages = .{.{ .dep = \"greet\", .module = \"greet\" }}, }" },
+        .{ ".{\n    .format = 1,\n    .name = \"N\"\n}\n", ".{\n    .format = 1,\n    .name = \"N\",\n    .packages = .{.{ .dep = \"greet\", .module = \"greet\" }},\n}\n" },
+    };
+    for (cases) |c| {
+        const out = try withPackage(testing.allocator, c[0], "greet");
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings(c[1], out);
+    }
+}
+
+test "a zui.zon the studio can't parse is an error to remove from, not a package missing" {
+    const big = try testing.allocator.alloc(u8, Manifest.max_bytes);
+    defer testing.allocator.free(big);
+    const head = ".{ .format = 1, .name = \"N\", .packages = .{.{ .dep = \"greet\", .module = \"greet\" }} }";
+    @memcpy(big[0..head.len], head);
+    @memset(big[head.len..], ' ');
+    try testing.expectError(error.Unreadable, withoutPackage(testing.allocator, big, "greet"));
+}
+
+test "a package taken out keeps the comments of those beside it" {
+    const text =
+        \\.{
+        \\    .packages = .{
+        \\        .{ .dep = "a", .module = "a" }, // keep a
+        \\        .{ .dep = "b", .module = "b" },
+        \\        .{ .dep = "c", .module = "c" }, // keep c
+        \\    },
+        \\}
+        \\
+    ;
+    const mid = (try withoutPackage(testing.allocator, text, "b")).?;
+    defer testing.allocator.free(mid);
+    try testing.expectEqualStrings(
+        \\.{
+        \\    .packages = .{
+        \\        .{ .dep = "a", .module = "a" }, // keep a
+        \\        .{ .dep = "c", .module = "c" }, // keep c
+        \\    },
+        \\}
+        \\
+    , mid);
+    const last_no_comma =
+        \\.{
+        \\    .packages = .{
+        \\        .{ .dep = "a", .module = "a" }, // keep a
+        \\        .{ .dep = "b", .module = "b" }
+        \\    },
+        \\}
+        \\
+    ;
+    const last = (try withoutPackage(testing.allocator, last_no_comma, "b")).?;
+    defer testing.allocator.free(last);
+    try testing.expectEqualStrings(
+        \\.{
+        \\    .packages = .{
+        \\        .{ .dep = "a", .module = "a" } // keep a
+        \\    },
+        \\}
+        \\
+    , last);
 }
