@@ -190,7 +190,9 @@ fn createProject(app: *App, f: *zui.Ui.Frame) !void {
     const path = v.folder.items;
     const io = f.io orelse return app.say("The project can't be written from here.", .{});
     const existing: starter.Existing = if (std.mem.eql(u8, path, app.new_confirmed.items)) .add_beside else .refuse;
-    starter.create(app.gpa, io, path, .{ .name = v.name.items, .id = v.id.items }, existing) catch |e| return switch (e) {
+    var left: starter.Leftover = .{};
+    starter.create(app.gpa, io, path, .{ .name = v.name.items, .id = v.id.items, .left = &left }, existing) catch |e| return switch (e) {
+        error.PartlyInstalled => app.say("The project couldn't be added to “{s}”, and these of its files couldn't be taken back out: {s}. Remove them by hand.", .{ path, left.names() }),
         error.NotEmpty => {
             try set(app.gpa, &app.new_confirmed, path);
             try app.say("“{s}” isn't empty. Press Create again to add the project beside what's there: nothing in it is written over.", .{path});

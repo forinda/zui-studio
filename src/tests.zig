@@ -7,6 +7,7 @@ const std = @import("std");
 const zui = @import("zui");
 const App = @import("App.zig");
 const Project = @import("project/Project.zig");
+const starter = @import("project/starter.zig");
 
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -318,4 +319,30 @@ test "New Project writes the starter and opens it; a folder that isn't empty onl
     var b2: [16]u8 = undefined;
     try testing.expectEqualStrings("mine", try t.dir.readFile(testing.io, "mine/notes.txt", &b2));
     _ = try t.dir.statFile(testing.io, "mine/build/zui_project.zig", .{});
+}
+
+test "New Project says which files stayed when what was moved in can't be taken back out" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try t.dir.createDirPath(testing.io, "mine");
+    try t.dir.writeFile(testing.io, .{ .sub_path = "mine/notes.txt", .data = "mine" });
+    var buf: [128]u8 = undefined;
+    const folder = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/mine", .{t.sub_path});
+    starter.test_race = true;
+    defer starter.test_race = false;
+    starter.test_fail_back = true;
+    defer starter.test_fail_back = false;
+
+    var s: Studio = .init();
+    defer s.deinit();
+    s.ui.reduced_motion = true;
+    try openNewProject(&s);
+    try typeInto(&s, "Name", "Notes");
+    try typeInto(&s, "Folder", folder);
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Create" }));
+    try s.run();
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Create" }));
+    try s.run();
+    _ = try s.find(.{ .role = .label, .label_contains = "couldn't be taken back out" });
+    try testing.expect(s.app.project == null);
 }

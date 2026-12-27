@@ -178,7 +178,7 @@ studio's `build.zig.zon`; a package name and fingerprint made from the name), `b
 then renamed into place: a failure leaves nothing. A folder that isn't empty is refused; Create pressed again for the
 same folder adds the starter beside what's there, refused if any of its top-level entries is already there: each
 entry moved in without replacing one made since the check (on Linux `renameat2`'s `RENAME_NOREPLACE`; elsewhere a look
-then a rename for now), those moved before a refusal or failure moved back out. The
+then a rename for now), those moved before a refusal or failure moved back out (one that can't be: `PartlyInstalled`, the dialog naming the files left). The
 studio's `zig build test` writes a starter and builds and tests it offline as the test project is.
 
 ### Packages

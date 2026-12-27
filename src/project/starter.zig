@@ -43,6 +43,28 @@ pub const Options = struct {
     /// Its id, reverse DNS (`Manifest.validAppId`).
     id: []const u8,
     zui: Dep = zui_dep,
+    /// Where `PartlyInstalled` names what stayed in the folder.
+    left: ?*Leftover = null,
+};
+
+/// The starter's entries left in a folder they couldn't be moved back
+/// out of: their names, ", " between, cut at the buffer's end.
+pub const Leftover = struct {
+    buf: [1024]u8 = undefined,
+    len: usize = 0,
+
+    pub fn names(l: *const Leftover) []const u8 {
+        return l.buf[0..l.len];
+    }
+
+    fn add(l: *Leftover, name: []const u8) void {
+        const sep = if (l.len > 0) ", " else "";
+        const room = l.buf.len - l.len;
+        if (sep.len + name.len > room) return;
+        @memcpy(l.buf[l.len..][0..sep.len], sep);
+        @memcpy(l.buf[l.len + sep.len ..][0..name.len], name);
+        l.len += sep.len + name.len;
+    }
 };
 
 /// A file of the starter: its path in the project and its bytes.
@@ -113,6 +135,9 @@ pub const Error = error{
     NotEmpty,
     /// A file of the starter is already in the folder.
     WouldOverwrite,
+    /// Moving in failed, and some entries moved couldn't be moved back
+    /// out: `Options.left` names them.
+    PartlyInstalled,
 };
 
 /// Whether `name` is an app's name: 1 to `Manifest.max_name` bytes of
@@ -319,7 +344,9 @@ pub fn isEmptyOrMissing(io: std.Io, path: []const u8) bool {
 
 /// Writes the starter for `opts` as the folder `path` (made with its
 /// parents when missing): into a temporary folder beside it first, then
-/// renamed into place, so a failure leaves nothing.
+/// renamed into place, so a failure leaves nothing, but for an entry
+/// that couldn't be moved back out of a folder it was added beside:
+/// `PartlyInstalled`, `opts.left` naming them.
 pub fn create(gpa: Allocator, io: std.Io, path: []const u8, opts: Options, existing: Existing) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -373,15 +400,25 @@ pub fn create(gpa: Allocator, io: std.Io, path: []const u8, opts: Options, exist
     var names: std.ArrayList([]const u8) = .empty;
     var it = from.iterate();
     while (try it.next(io)) |e| try names.append(arena, try arena.dupe(u8, e.name));
-    if (@import("builtin").is_test and race and names.items.len > 0) {
+    if (@import("builtin").is_test and test_race and names.items.len > 0) {
         raced = raced_buf[0..names.getLast().len];
         @memcpy(@constCast(raced), names.getLast());
         try to.writeFile(io, .{ .sub_path = raced, .data = "theirs" });
     }
     for (names.items, 0..) |name, i| renameNoReplace(io, from, to, name) catch |e| {
-        for (names.items[0..i]) |back| std.Io.Dir.rename(to, back, from, back, io) catch |b|
-            log.warn("{s} not moved back out of the folder: {t}", .{ back, b });
-        return e;
+        var stayed = false;
+        for (names.items[0..i], 0..) |back, k| {
+            const moved_back = if (@import("builtin").is_test and test_fail_back and k == 0)
+                error.AccessDenied
+            else
+                std.Io.Dir.rename(to, back, from, back, io);
+            moved_back catch |b| {
+                log.warn("{s} not moved back out of the folder: {t}", .{ back, b });
+                if (opts.left) |l| l.add(back);
+                stayed = true;
+            };
+        }
+        return if (stayed) error.PartlyInstalled else e;
     };
 }
 
@@ -399,9 +436,11 @@ fn renameNoReplace(io: std.Io, from: std.Io.Dir, to: std.Io.Dir, name: []const u
             else => |e| std.posix.unexpectedErrno(e),
         };
     }
-    // ponytail: elsewhere a look then a rename, a window between them; the
-    // system's no-replace rename (renamex_np RENAME_EXCL on macOS,
-    // MoveFileEx without REPLACE_EXISTING on Windows) once the studio runs there.
+    // ponytail: elsewhere a look then a rename, a window between them. The
+    // studio runs on Linux only today (zui's Windows and macOS backends
+    // aren't built); the upgrade is the system's no-replace rename,
+    // renamex_np with RENAME_EXCL on macOS, MoveFileEx without
+    // MOVEFILE_REPLACE_EXISTING on Windows, once it runs there.
     if (to.statFile(io, name, .{ .follow_symlinks = false })) |_| return error.WouldOverwrite else |e| if (e != error.FileNotFound) return e;
     try std.Io.Dir.rename(from, name, to, name, io);
 }
@@ -410,7 +449,9 @@ fn renameNoReplace(io: std.Io, from: std.Io.Dir, to: std.Io.Dir, name: []const u
 var fail_at: ?usize = null;
 /// Tests: another program making the last entry moved after the check
 /// (a file holding "theirs"), its name kept in `raced`.
-var race = false;
+pub var test_race = false;
+/// Tests: the first entry moved can't be moved back out.
+pub var test_fail_back = false;
 var raced_buf: [64]u8 = undefined;
 var raced: []const u8 = "";
 
@@ -446,8 +487,8 @@ test "beside what's there, an entry made meanwhile is never written over" {
     try t.dir.writeFile(testing.io, .{ .sub_path = "mine/notes.txt", .data = "mine" });
     const p = try tmpPath(&t, &buf, "mine");
     // Another program makes the last entry after the check, before it moves.
-    race = true;
-    defer race = false;
+    test_race = true;
+    defer test_race = false;
     try testing.expectError(error.WouldOverwrite, create(testing.allocator, testing.io, p, test_opts, .add_beside));
     var d = try t.dir.openDir(testing.io, "mine", .{});
     defer d.close(testing.io);
@@ -456,6 +497,29 @@ test "beside what's there, an entry made meanwhile is never written over" {
     // Nothing of the starter left: what moved before went back.
     try testing.expectEqual(2, try entries(&t, "mine"));
     try testing.expectEqual(1, try entries(&t, "."));
+}
+
+test "an entry that can't be moved back out is named: the project partly there" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var buf: [256]u8 = undefined;
+    try t.dir.createDirPath(testing.io, "mine");
+    try t.dir.writeFile(testing.io, .{ .sub_path = "mine/notes.txt", .data = "mine" });
+    const p = try tmpPath(&t, &buf, "mine");
+    test_race = true;
+    defer test_race = false;
+    test_fail_back = true;
+    defer test_fail_back = false;
+    var left: Leftover = .{};
+    var opts = test_opts;
+    opts.left = &left;
+    try testing.expectError(error.PartlyInstalled, create(testing.allocator, testing.io, p, opts, .add_beside));
+    // notes.txt, theirs, and the one named.
+    try testing.expectEqual(3, try entries(&t, "mine"));
+    try testing.expect(left.names().len > 0);
+    var d = try t.dir.openDir(testing.io, "mine", .{});
+    defer d.close(testing.io);
+    _ = try d.statFile(testing.io, left.names(), .{ .follow_symlinks = false });
 }
 
 test "the starter's files: a manifest that reads, a package Zig takes, the generated build file" {
