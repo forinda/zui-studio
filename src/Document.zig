@@ -362,7 +362,16 @@ pub fn paste(d: *Document, gpa: std.mem.Allocator, text: []const u8, x: f32, y: 
     for (clip.nodes, 0..) |n, j| {
         const parent: ?u16 = if (n.parent) |p| (if (p < j and first + p < d.len and d.nodes[first + p].kind == .frame) first + p else null) else null;
         const c = n.fill;
-        _ = d.add(n.kind, n.name, .{ .x = finite(finite(n.x) + dx), .y = finite(finite(n.y) + dy), .w = @max(0, finite(n.w)), .h = @max(0, finite(n.h)) }, .{ .r = @truncate(c >> 24), .g = @truncate(c >> 16), .b = @truncate(c >> 8), .a = @truncate(c) }, parent) catch break;
+        _ = d.add(n.kind, n.name, .{ .x = finite(n.x), .y = finite(n.y), .w = @max(0, finite(n.w)), .h = @max(0, finite(n.h)) }, .{ .r = @truncate(c >> 24), .g = @truncate(c >> 16), .b = @truncate(c >> 8), .a = @truncate(c) }, parent) catch break;
+    }
+    // Then all moved by one amount, as far as the bound lets every one.
+    var idx: [max_nodes]u16 = undefined;
+    for (first..d.len, 0..) |k, j| idx[j] = @intCast(k);
+    const added = idx[0 .. d.len - first];
+    const by = d.within(added, dx, dy);
+    for (added) |k| {
+        d.nodes[k].rect.x += by[0];
+        d.nodes[k].rect.y += by[1];
     }
     d.selected = first;
     return first;
@@ -552,4 +561,16 @@ test "a node's place stays within max_coord as it's edited, so the design reads 
     try d.store(testing.allocator, &stored);
     const back = fromStored(&stored);
     for (d.all(), back.nodes[0..back.len]) |a, b| try testing.expectEqual(a.rect, b.rect);
+}
+
+test "a paste near the bound moves every node by the same amount, keeping their places in each other" {
+    var d = sample();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try d.writeNodes(0, &out.writer);
+    var e: Document = .{};
+    const k = try e.paste(testing.allocator, out.written(), max_coord - 20, 0);
+    const rel = d.nodes[1].rect.x - d.nodes[0].rect.x;
+    try testing.expectEqual(rel, e.nodes[k + 1].rect.x - e.nodes[k].rect.x);
+    for (e.all()) |n| try testing.expect(@abs(n.rect.x) <= max_coord);
 }
