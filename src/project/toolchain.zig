@@ -182,6 +182,16 @@ pub fn minimumOf(zon: []const u8) ?[]const u8 {
 /// A minimum version's longest text.
 pub const max_minimum = 64;
 
+/// A project's `.zig` (untrusted: a cloned project's) as a whole path:
+/// a relative one from the project's canonical folder `dir`, an absolute
+/// one as it is. A bare name (no `/`) is never looked up on `PATH`:
+/// `NotAPath`.
+pub fn projectZigPath(buf: []u8, dir: []const u8, value: []const u8) error{ NotAPath, NameTooLong }![]const u8 {
+    if (std.mem.indexOfScalar(u8, value, '/') == null) return error.NotAPath;
+    if (std.fs.path.isAbsolute(value)) return value;
+    return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, value }) catch error.NameTooLong;
+}
+
 /// Which Zig to look at: the project's choice wins over the studio's,
 /// either over what's found.
 pub const Choice = struct {

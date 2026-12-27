@@ -207,6 +207,15 @@ each frame (never waited on), stopped after 3 seconds: usable when it prints 0.1
 not there, not a program, a failed run, no version, not a version, another version, older than the project asks,
 no answer. Changing a path looks again at once.
 
+A project's `.zig` is untrusted (a cloned project's manifest may name any program): it is never run until the
+person allows it. Opening a project naming one asks "Use This Project's Zig?" (Allow, Don't Allow); until then, and
+after a no, the Zig for all projects or the one found is used. A yes is kept in the studio's own settings (never in
+the project), under a key made from the project's canonical folder and the exact `.zig` value, so either changing
+asks again; a path the person types in Preferences for the project is their yes. A relative value is made whole
+from the project's folder before it is looked at or run; a bare name (`zig`) is never looked up on `PATH` nor run.
+`zig version`'s output is read a bounded amount each poll, the deadline checked first; past 256 bytes it isn't
+Zig and is stopped at once.
+
 ### Plugins (seam now, editor plugins later)
 
 - Build-time plugins: in the format now (`.plugins`), as above.

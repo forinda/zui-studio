@@ -55,6 +55,12 @@ settings: ?zui.Settings = null,
 zig: toolchain.Probe,
 /// The probe owes a start (the choice or the project changed).
 zig_owed: bool = true,
+/// The project's own Zig waits for the person's yes (`Use This
+/// Project's Zig?` shown), or was refused this session.
+zig_ask: bool = false,
+zig_declined: bool = false,
+/// The frame loop's Io, for messages that touch files.
+io: ?std.Io = null,
 /// The frame loop's sources, kept for `deinit` to stop what runs.
 sources: ?*zui.Sources = null,
 /// Preferences: shown, its state, the Zig paths as typed.
@@ -164,7 +170,11 @@ pub const max_zoom = 8;
 pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) !void {
     const name = msg.action;
     if (std.mem.startsWith(u8, name, "new_")) return app.newProject(f, name);
-    if (std.mem.startsWith(u8, name, "pref_")) return app.preference(name);
+    if (std.mem.startsWith(u8, name, "pref_")) {
+        // The probe starts again in the next frame: ask for it.
+        f.redrawIn(1);
+        return app.preference(name);
+    }
     const eql = std.mem.eql;
     if (eql(u8, name, "new")) app.doc = .{};
     if (eql(u8, name, "zoom_in")) app.zoom = @min(max_zoom, app.zoom * 1.25);
@@ -193,16 +203,70 @@ fn preference(app: *App, name: []const u8) !void {
     } else if (eql(u8, name, "pref_zig_project")) {
         const p = if (app.project) |*p| p else return;
         p.setZig(app.pref_zig_project.items) catch |e| log.warn("the project's Zig not saved: {t}", .{e});
+        // The person's own choice: allowed.
+        if (app.io) |io| app.allowProjectZig(io);
+    } else if (eql(u8, name, "pref_allow_zig")) {
+        app.zig_ask = false;
+        if (app.io) |io| app.allowProjectZig(io);
+    } else if (eql(u8, name, "pref_deny_zig")) {
+        app.zig_ask = false;
+        app.zig_declined = true;
     }
     app.zig_owed = true;
 }
 
-/// The Zig chosen: the project's, else the studio's.
-fn zigChoice(app: *const App) toolchain.Choice {
+/// The Zig chosen: the project's when the person allowed it, else the
+/// studio's. `buf` holds the project's made whole.
+fn zigChoice(app: *const App, io: std.Io, buf: []u8) toolchain.Choice {
     return .{
-        .project = if (app.project) |p| p.manifest.zig else null,
+        .project = app.allowedProjectZig(io, buf),
         .global = if (app.settings) |st| st.getString(setting_zig) else null,
     };
+}
+
+/// What the open project asks of its Zig.
+const ZigAsk = struct {
+    /// Its `.zig` as written.
+    value: []const u8,
+    /// Made whole; null: a bare name, never run.
+    path: ?[]const u8,
+    /// The settings' key its approval is kept under: the project's
+    /// canonical folder and the value, hashed.
+    key: [28]u8,
+};
+
+/// The open project's `.zig`, if it names one (`buf` holds the path).
+fn projectZigAsk(app: *const App, io: std.Io, buf: []u8) ?ZigAsk {
+    const p = app.project orelse return null;
+    const value = p.manifest.zig orelse return null;
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0 .. std.Io.Dir.cwd().realPathFile(io, p.path, &dir_buf) catch return null];
+    var h = std.hash.Wyhash.init(0);
+    h.update(dir);
+    h.update(&.{0});
+    h.update(value);
+    var ask: ZigAsk = .{ .value = value, .path = toolchain.projectZigPath(buf, dir, value) catch null, .key = undefined };
+    _ = std.fmt.bufPrint(&ask.key, "zig.allowed.{x:0>16}", .{h.final()}) catch unreachable;
+    return ask;
+}
+
+/// The project's Zig, whole, when the person allowed it for this
+/// project and this value; else null (never run).
+fn allowedProjectZig(app: *const App, io: std.Io, buf: []u8) ?[]const u8 {
+    const ask = app.projectZigAsk(io, buf) orelse return null;
+    const path = ask.path orelse return null;
+    const st = app.settings orelse return null;
+    const kept = st.getString(&ask.key) orelse return null;
+    return if (std.mem.eql(u8, kept, ask.value)) path else null;
+}
+
+/// Keeps the person's yes to the project's Zig as it stands.
+fn allowProjectZig(app: *App, io: std.Io) void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ask = app.projectZigAsk(io, &buf) orelse return;
+    const st = if (app.settings) |*st| st else return;
+    st.setString(&ask.key, ask.value) catch |e| return log.warn("the project's Zig not allowed: {t}", .{e});
+    st.save() catch |e| log.warn("the studio's settings not saved: {t}", .{e});
 }
 
 /// The open project's `minimum_zig_version`, if it names one.
@@ -223,15 +287,33 @@ fn lookForZig(app: *App, f: *zui.Ui.Frame) !void {
     const s = f.sources orelse return;
     const io = f.io orelse return;
     app.sources = s;
+    app.io = io;
     if (app.zig_owed) {
         app.zig_owed = false;
         var min_buf: [toolchain.max_minimum]u8 = undefined;
-        try app.zig.start(s, io, app.zigChoice(), app.places, app.projectMinimum(io, &min_buf));
+        var zig_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const choice = app.zigChoice(io, &zig_buf);
+        // A project's Zig not allowed yet is asked about, never run.
+        if (choice.project == null and !app.zig_declined) {
+            if (app.projectZigAsk(io, &zig_buf)) |ask| app.zig_ask = ask.path != null;
+        }
+        try app.zig.start(s, io, choice, app.places, app.projectMinimum(io, &min_buf));
     }
     // The real clock, not the frame's: a stepped one (headless) would
     // run past the limit before the program had a chance to answer.
     const now = std.Io.Clock.awake.now(io).toMilliseconds();
     if (app.zig.poll(s, io, now, f.exits)) |ms| f.redrawIn(@intCast(@max(1, ms)));
+}
+
+/// What the project's own Zig is, in words.
+fn projectZigWords(app: *const App, ui: *Ui, p: Project) []const u8 {
+    const value = p.manifest.zig orelse return "Wins over the one for all projects; kept in zui.zon";
+    const io = app.io orelse return "";
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (app.allowedProjectZig(io, &buf) != null) return "Allowed; wins over the one for all projects";
+    if (std.mem.indexOfScalar(u8, value, '/') == null)
+        return ui.fmt("“{s}” isn't a path: a project's Zig runs only by its path", .{value});
+    return ui.fmt("“{s}” not allowed: the one for all projects is used", .{value});
 }
 
 /// What the Zig found is, in words (the frame's arena).
@@ -339,6 +421,8 @@ pub fn openProject(app: *App, gpa: std.mem.Allocator, io: std.Io, path: []const 
     try set(gpa, &app.pref_zig_project, p.manifest.zig orelse "");
     app.project = p;
     app.zig_owed = true;
+    app.zig_ask = false;
+    app.zig_declined = false;
 }
 
 fn finiteOr(v: f32, default: f32) f32 {
@@ -353,6 +437,8 @@ pub fn closeProject(app: *App) void {
     app.project = null;
     app.pref_zig_project.clearRetainingCapacity();
     app.zig_owed = true;
+    app.zig_ask = false;
+    app.zig_declined = false;
 }
 
 /// The studio as it is, into `p`'s state.
@@ -405,6 +491,7 @@ fn screen(app: *const App, ui: *Ui) void {
         }, .about_open),
         newProjectDialog(app, ui),
         ui.preferencesDialog(&pref_pages, .prefs_open, .prefs).mount(.{zigPage(app, ui)}),
+        zigAskDialog(app, ui),
     });
 }
 
@@ -417,11 +504,27 @@ const pref_pages = [_]w.PreferencesPage{
     } },
 };
 
+/// Use This Project's Zig?: a cloned project's manifest may name any
+/// program; it runs only once the person says so.
+fn zigAskDialog(app: *const App, ui: *Ui) Ui.Node {
+    const value = if (app.project) |p| p.manifest.zig orelse "" else "";
+    const text = ui.fmt("This project asks to be built with “{s}”. Allow it only if you trust the project: zui Studio runs that program. Until then it uses the Zig for all projects.", .{value});
+    return ui.dialog("Use This Project's Zig?", .zig_ask).set(.width, .fixed(440)).on(.close, .{ .action = "pref_deny_zig" }).mount(.{
+        ui.column().set(.padding, .all(.lg)).set(.gap, .md).set(.width, .grow).mount(.{
+            ui.label(text).set(.wrap, true).set(.width, .grow),
+            ui.row().set(.gap, .sm).set(.width, .grow).set(.main_align, .end).mount(.{
+                ui.button("Don't Allow").on(.click, .{ .action = "pref_deny_zig" }),
+                ui.button("Allow").on(.click, .{ .action = "pref_allow_zig" }),
+            }),
+        }),
+    }).node();
+}
+
 /// Preferences › Zig: the Zig found and its version, the paths chosen.
 fn zigPage(app: *const App, ui: *Ui) Ui.Node {
     const words = zigWords(app, ui.f);
-    const project = if (app.project != null)
-        ui.entryRow("Zig for This Project", .pref_zig_project).set(.subtitle, "Wins over the one for all projects; kept in zui.zon").on(.change, .{ .action = "pref_zig_project" }).node()
+    const project = if (app.project) |p|
+        ui.entryRow("Zig for This Project", .pref_zig_project).set(.subtitle, projectZigWords(app, ui, p)).on(.change, .{ .action = "pref_zig_project" }).node()
     else
         ui.actionRow("Zig for This Project").set(.subtitle, "Open a project to choose its own").node();
     return ui.column().set(.gap, .lg).set(.width, .grow).mount(.{

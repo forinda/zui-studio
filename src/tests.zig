@@ -351,8 +351,9 @@ test "New Project says which files stayed when what was moved in can't be taken 
 /// Frames until `done(app)`, a real moment between them (a child
 /// process answering).
 fn settleUntil(s: *Studio, comptime done: fn (*App) bool) !void {
-    for (0..300) |_| {
-        _ = try s.window();
+    for (0..300) |k| {
+        // The first run hears what's queued on the window.
+        if (k > 0) _ = try s.window();
         try s.run();
         if (done(&s.app)) return;
         std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
@@ -427,7 +428,8 @@ test "the project's own Zig wins over the studio's, kept in its manifest" {
     try openPreferences(&s);
     try settleUntil(&s, zigKnown);
     try testing.expect(s.app.zig.usable() == null);
-    const mine = try std.fmt.bufPrint(&b[2], ".zig-cache/tmp/{s}/mine/zig", .{t.sub_path});
+    const mine = "mine/zig";
+    _ = &b[2];
     try typeInto(&s, "Zig for This Project", mine);
     try settleUntil(&s, zigKnown);
     try testing.expect(std.mem.endsWith(u8, s.app.zig.usable().?, "mine/zig"));
@@ -443,4 +445,100 @@ test "no Zig anywhere is said in words" {
     try openPreferences(&s);
     try settleUntil(&s, zigKnown);
     _ = try s.find(.{ .label_contains = "No Zig found on PATH" });
+}
+
+/// Opens the test project in `t` with `.zig = zig` in its manifest.
+fn projectAsking(s: *Studio, t: *testing.TmpDir, buf: []u8, zig: []const u8) !void {
+    var mb: [512]u8 = undefined;
+    const text = try std.fmt.bufPrint(&mb, ".{{ .format = 1, .id = \"org.example.notes\", .name = \"Notes\", .windows = .{{ .main = .{{ .screen = \"screens/main.zon\" }} }}, .zig = \"{s}\" }}\n", .{zig});
+    try t.dir.writeFile(testing.io, .{ .sub_path = "zui.zon", .data = text });
+    const path = try std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}", .{t.sub_path});
+    try s.app.openProject(gpa, testing.io, path, null);
+}
+
+fn ran(t: *testing.TmpDir) bool {
+    _ = t.dir.statFile(testing.io, "tools/ran", .{}) catch return false;
+    return true;
+}
+
+test "a project's own Zig never runs until the person allows it; the answer kept in the studio's settings, asked again when it changes" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try toolchain.fakeZig(&t, "bin/zig", "echo 0.17.0");
+    // The project's Zig, relative to its folder, says when it ran.
+    try toolchain.fakeZig(&t, "tools/zig", "touch \"$(dirname \"$0\")/ran\"; echo 0.17.0");
+    var b: [2][128]u8 = undefined;
+    const bin = try std.fmt.bufPrint(&b[0], ".zig-cache/tmp/{s}/bin", .{t.sub_path});
+    {
+        var s = try studioIn(&t, bin);
+        defer s.deinit();
+        defer s.app.closeProject();
+        try projectAsking(&s, &t, &b[1], "tools/zig");
+        try settleUntil(&s, zigKnown);
+        _ = try s.find(.{ .role = .dialog, .label = "Use This Project's Zig?" });
+        _ = try s.find(.{ .label_contains = "tools/zig" });
+        var audit = try zui.testing.audit(gpa, .fromUi(&s.ui, s.win.?.bitmap()));
+        defer audit.deinit();
+        try audit.expectAccessible(.{});
+        try testing.expect(!ran(&t));
+        try testing.expect(std.mem.endsWith(u8, s.app.zig.usable().?, "bin/zig"));
+        zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Don't Allow" }));
+        try settleUntil(&s, zigKnown);
+        try testing.expect(!ran(&t));
+        try testing.expect(std.mem.endsWith(u8, s.app.zig.usable().?, "bin/zig"));
+    }
+    {
+        // Asked again next time; allowed, it runs (its path made whole).
+        var s = try studioIn(&t, bin);
+        defer s.deinit();
+        defer s.app.closeProject();
+        try projectAsking(&s, &t, &b[1], "tools/zig");
+        try settleUntil(&s, zigKnown);
+        zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Allow" }));
+        try settleUntil(&s, zigKnown);
+        try testing.expect(ran(&t));
+        const used = s.app.zig.usable().?;
+        try testing.expect(std.fs.path.isAbsolute(used) and std.mem.endsWith(u8, used, "tools/zig"));
+    }
+    try t.dir.deleteFile(testing.io, "tools/ran");
+    {
+        // Kept: not asked again for the same project and value.
+        var s = try studioIn(&t, bin);
+        defer s.deinit();
+        defer s.app.closeProject();
+        try projectAsking(&s, &t, &b[1], "tools/zig");
+        try settleUntil(&s, zigKnown);
+        try testing.expect(!s.app.zig_ask);
+        try testing.expect(ran(&t));
+    }
+    try t.dir.deleteFile(testing.io, "tools/ran");
+    {
+        // Another value: asked again, not run meanwhile.
+        var s = try studioIn(&t, bin);
+        defer s.deinit();
+        defer s.app.closeProject();
+        try projectAsking(&s, &t, &b[1], "./tools/zig");
+        try settleUntil(&s, zigKnown);
+        try testing.expect(s.app.zig_ask);
+        try testing.expect(!ran(&t));
+    }
+}
+
+test "a project's Zig named without a path is never looked up on PATH nor run" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try toolchain.fakeZig(&t, "bin/zig", "touch \"$(dirname \"$0\")/../tools/ran\"; echo 0.17.0");
+    try t.dir.createDirPath(testing.io, "tools");
+    var b: [2][128]u8 = undefined;
+    const bin = try std.fmt.bufPrint(&b[0], ".zig-cache/tmp/{s}/bin", .{t.sub_path});
+    var s = try studioIn(&t, "");
+    defer s.deinit();
+    defer s.app.closeProject();
+    _ = bin;
+    try projectAsking(&s, &t, &b[1], "zig");
+    try openPreferences(&s);
+    try settleUntil(&s, zigKnown);
+    try testing.expect(!s.app.zig_ask);
+    try testing.expect(!ran(&t));
+    _ = try s.find(.{ .label_contains = "isn't a path" });
 }
