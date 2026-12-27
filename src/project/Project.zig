@@ -11,6 +11,7 @@
 const std = @import("std");
 const zui = @import("zui");
 const Manifest = @import("Manifest.zig");
+const Document = @import("../Document.zig");
 const packages = @import("packages.zig");
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.project);
@@ -45,6 +46,10 @@ pub const State = struct {
 
 /// The state as kept on disk.
 pub const Stored = zui.Persisted(State, .{});
+/// The design as kept on disk (`Document.Stored`).
+pub const Design = zui.Persisted(Document.Stored, .{});
+/// The design's file in `state_dir`.
+pub const design_file = "design.json";
 
 gpa: Allocator,
 io: std.Io,
@@ -52,6 +57,7 @@ io: std.Io,
 path: []u8,
 manifest: Manifest,
 state: Stored,
+design: Design,
 
 /// Opens the project in folder `path`: its manifest read (a refusal
 /// `Manifest.load`'s error, said in `problem`), its state read.
@@ -77,7 +83,14 @@ pub fn open(gpa: Allocator, io: std.Io, path: []const u8, problem: ?*Manifest.Pr
         errdefer gpa.free(d);
         break :blk .{ .value = .{}, .gpa = gpa, .io = io, .opts = .{}, .dir = d, .name = try gpa.dupe(u8, state_file), .read_only = true, .problem = .unreadable };
     };
-    return .{ .gpa = gpa, .io = io, .path = owned, .manifest = manifest, .state = state };
+    var st = state;
+    errdefer st.deinit();
+    const design: Design = if (!st.read_only) try Design.load(gpa, io, sdir, design_file, .{}) else blk: {
+        const d = try gpa.dupe(u8, sdir);
+        errdefer gpa.free(d);
+        break :blk .{ .value = .{}, .gpa = gpa, .io = io, .opts = .{}, .dir = d, .name = try gpa.dupe(u8, design_file), .read_only = true, .problem = .unreadable };
+    };
+    return .{ .gpa = gpa, .io = io, .path = owned, .manifest = manifest, .state = st, .design = design };
 }
 
 /// Whether the project's `.zui-studio` is missing or a real folder (not
@@ -91,8 +104,14 @@ fn stateDirSafe(io: std.Io, dir: std.Io.Dir) bool {
     const st = dir.statFile(io, state_dir, .{ .follow_symlinks = false }) catch |e| return e == error.FileNotFound;
     if (st.kind != .directory) return false;
     // Nor the state file a link (read through it, kept aside as it).
-    const file = dir.statFile(io, state_dir ++ "/" ++ state_file, .{ .follow_symlinks = false }) catch |e| return e == error.FileNotFound;
-    return file.kind != .sym_link;
+    for ([_][]const u8{ state_dir ++ "/" ++ state_file, state_dir ++ "/" ++ design_file }) |name| {
+        const file = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |e| {
+            if (e == error.FileNotFound) continue;
+            return false;
+        };
+        if (file.kind == .sym_link) return false;
+    }
+    return true;
 }
 
 /// Saves the studio's state for the project now, unless `.zui-studio`
@@ -114,13 +133,25 @@ fn recheck(p: *Project) void {
     if (!safe) {
         log.info("{s} changed to a link or a file: the studio's state isn't saved", .{state_dir});
         p.state.read_only = true;
+        p.design.read_only = true;
     }
+}
+
+/// Saves the design now (`state_dir` checked first, as every save).
+pub fn saveDesign(p: *Project) !void {
+    p.recheck();
+    if (p.design.read_only) return error.ReadOnly;
+    try p.design.save();
 }
 
 /// Closes the project, its state saved first when it changed (a failure
 /// logged: the state is the studio's, the project loses nothing).
 pub fn close(p: *Project) void {
     p.recheck();
+    // What wasn't saved isn't written behind the person's back (autosave
+    // saved it already; with it off they chose).
+    p.design.dirty = false;
+    p.design.deinit();
     p.state.deinit();
     p.manifest.deinit();
     p.gpa.free(p.path);

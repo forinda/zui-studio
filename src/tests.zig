@@ -22,7 +22,9 @@ const Studio = struct {
     win: ?zui.headless.Window = null,
 
     fn init() Studio {
-        return .{ .ui = zui.Ui.init(gpa), .app = App.init(gpa) catch @panic("out of memory") };
+        var ui = zui.Ui.init(gpa);
+        ui.confirm_close = true;
+        return .{ .ui = ui, .app = App.init(gpa) catch @panic("out of memory") };
     }
 
     fn deinit(s: *Studio) void {
@@ -838,4 +840,135 @@ test "Project › Packages: a package fetched by Zig is named in both files; one
     try s.run();
     try testing.expectEqualStrings(zon_before, try t.dir.readFile(testing.io, "proj/build.zig.zon", &rb[1]));
     try testing.expectEqualStrings(zui_before, try t.dir.readFile(testing.io, "proj/zui.zon", &rb[0]));
+}
+
+/// The design file of the project at `t`'s root, or null.
+fn designText(t: *testing.TmpDir, buf: []u8) ?[]const u8 {
+    return t.dir.readFile(testing.io, ".zui-studio/design.json", buf) catch null;
+}
+
+fn openDesignProject(s: *Studio, t: *testing.TmpDir, buf: []u8) !void {
+    const path = try Project.testProject(t, buf);
+    try s.app.openProject(gpa, testing.io, path, null);
+    try s.run();
+}
+
+fn movedTo(t: *testing.TmpDir, x: []const u8) !bool {
+    var b: [64 * 1024]u8 = undefined;
+    const text = designText(t, &b) orelse return false;
+    return std.mem.indexOf(u8, text, x) != null;
+}
+
+test "autosave: an edit is on disk a moment after, written whole each time" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var s = try studioIn(&t, "");
+    defer s.deinit();
+    defer s.app.closeProject();
+    var b: [128]u8 = undefined;
+    try openDesignProject(&s, &t, &b);
+    for (0..5) |k| {
+        s.app.doc.nodes[1].rect.x = @floatFromInt(1000 + k);
+        var xb: [32]u8 = undefined;
+        const want = try std.fmt.bufPrint(&xb, "\"x\": {d}", .{1000 + k});
+        // Not yet: a moment after the edit.
+        _ = try s.window();
+        try s.run();
+        try testing.expect(!try movedTo(&t, want));
+        (try s.window()).advance(1500);
+        try s.run();
+        try testing.expect(try movedTo(&t, want));
+        // Never half written: what's there reads whole.
+        var rb: [64 * 1024]u8 = undefined;
+        const v = try std.json.parseFromSlice(std.json.Value, gpa, designText(&t, &rb).?, .{});
+        v.deinit();
+    }
+    try testing.expect(!std.mem.startsWith(u8, s.win.?.title(), "•"));
+}
+
+test "autosave off: the title marks unsaved changes; closing asks, each answer does what it says; Ctrl+S saves" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var s = try studioIn(&t, "");
+    defer s.deinit();
+    defer s.app.closeProject();
+    try s.app.settings.?.setBool("autosave", false);
+    var b: [128]u8 = undefined;
+    try openDesignProject(&s, &t, &b);
+    s.app.doc.nodes[1].rect.x = 777;
+    _ = try s.window();
+    try s.run();
+    try testing.expect(std.mem.startsWith(u8, s.win.?.title(), "• "));
+    try testing.expect(!try movedTo(&t, "\"x\": 777"));
+    // Cancel: still open, nothing written.
+    (try s.window()).inject(.close);
+    try s.run();
+    _ = try s.find(.{ .role = .dialog, .label = "Save Changes?" });
+    var audit = try zui.testing.audit(gpa, .fromUi(&s.ui, s.win.?.bitmap()));
+    defer audit.deinit();
+    try audit.expectAccessible(.{});
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Cancel" }));
+    try s.run();
+    try testing.expect(!s.app.closed and !try movedTo(&t, "\"x\": 777"));
+    // Ctrl+S: saved, the mark gone, closing asks nothing.
+    zui.testing.press(try s.window(), .s, .{ .ctrl = true });
+    try s.run();
+    try testing.expect(try movedTo(&t, "\"x\": 777"));
+    try testing.expect(!std.mem.startsWith(u8, s.win.?.title(), "•"));
+    // Don't Save: closed, the edit not written.
+    s.app.doc.nodes[1].rect.x = 778;
+    (try s.window()).inject(.close);
+    try s.run();
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Don't Save" }));
+    try s.run();
+    try testing.expect(s.app.closed and !try movedTo(&t, "\"x\": 778"));
+    // Save: written, then closed.
+    s.app.closed = false;
+    s.app.doc.nodes[1].rect.x = 779;
+    _ = try s.window();
+    try s.run();
+    (try s.window()).inject(.close);
+    try s.run();
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Save" }));
+    try s.run();
+    try testing.expect(s.app.closed and try movedTo(&t, "\"x\": 779"));
+}
+
+test "a save that fails is said in an info bar, the edits kept, and goes through once it can" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var s = try studioIn(&t, "");
+    defer s.deinit();
+    defer s.app.closeProject();
+    var b: [128]u8 = undefined;
+    try openDesignProject(&s, &t, &b);
+    try t.dir.createDirPath(testing.io, ".zui-studio");
+    var pb: [160]u8 = undefined;
+    const sd = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/.zui-studio\x00", .{t.sub_path});
+    _ = std.os.linux.chmod(sd[0 .. sd.len - 1 :0], 0o555);
+    defer _ = std.os.linux.chmod(sd[0 .. sd.len - 1 :0], 0o755);
+    s.app.doc.nodes[1].rect.x = 555;
+    (try s.window()).advance(1500);
+    try s.run();
+    _ = try s.find(.{ .role = .alert, .label_contains = "couldn't be saved" });
+    try testing.expectEqual(@as(f32, 555), s.app.doc.nodes[1].rect.x);
+    _ = std.os.linux.chmod(sd[0 .. sd.len - 1 :0], 0o755);
+    s.app.doc.nodes[1].rect.x = 556;
+    (try s.window()).advance(1500);
+    try s.run();
+    try testing.expect(try movedTo(&t, "\"x\": 556"));
+    try testing.expectError(error.NoNode, s.find(.{ .role = .alert, .label_contains = "couldn't be saved" }));
+}
+
+test "Preferences › Editing › Save Automatically turns autosave off, kept in the studio's settings" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var s = try studioIn(&t, "");
+    defer s.deinit();
+    try openPreferences(&s);
+    zui.testing.click(try s.window(), try s.find(.{ .role = .list_item, .label = "Editing" }));
+    try s.run();
+    zui.testing.click(try s.window(), try s.find(.{ .role = .@"switch", .label = "Save Automatically" }));
+    try s.run();
+    try testing.expectEqual(false, s.app.settings.?.getBool("autosave").?);
 }

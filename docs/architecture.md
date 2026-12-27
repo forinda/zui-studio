@@ -279,3 +279,19 @@ Limits: the module is named as the package (another name is an edit of `zui.zon`
 typed, so a `file://` URL or a local path works too; what Zig put under the project's `zig-pkg/` for a refused
 fetch stays there.
 
+### Saving the design
+
+The design is saved for the person a moment (one second) after an edit, the preference Preferences › Editing ›
+Save Automatically, on by default. An edit is any change to what the document draws (`Document.hash`: kinds, names,
+rects, fills, parents; not the selection). The design goes to `.zui-studio/design.json` in the project (zui's
+`Persisted`: a temporary file, synced, renamed over it; `.zui-studio` and both of its files checked not to be links
+before each save, as the studio's state is), and comes back when the project opens. With autosave off the window's
+title starts with "• " while edits aren't saved, File › Save (Ctrl+S) saves, and closing asks "Save Changes?"
+(Save, Don't Save, Cancel) through `Ui.confirm_close`; with it on, a pending save is made before the window closes
+or the project does. A save that fails is said in an info bar over the canvas; the edits stay in the window and are
+saved again at the next change. Save changes nothing else, so it's no undo step; the debug server's `fire` reaches
+it as any action.
+
+Limits: the design file is a stand-in, a JSON of the document's nodes (numbers held within ±100,000, parents only
+earlier frames, at most 256 nodes), until screens are saved as their ZON (#1).
+

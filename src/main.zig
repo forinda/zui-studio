@@ -14,6 +14,8 @@ const app_id = "org.forinda.ZuiStudio";
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     var ui = zui.Ui.init(gpa);
+    // The studio answers a close: "Save Changes?" when edits aren't saved.
+    ui.confirm_close = true;
     defer ui.deinit();
     var window = try zui.Window.openFromEnv(gpa, init.environ_map, "zui Studio", null);
     defer window.close();

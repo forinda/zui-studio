@@ -48,6 +48,78 @@ pub const Node = struct {
     }
 };
 
+/// A node as a design file keeps it (`zui.Persisted`'s plain values).
+pub const StoredNode = struct {
+    kind: Kind = .rectangle,
+    name: std.ArrayList(u8) = .empty,
+    x: f32 = 0,
+    y: f32 = 0,
+    w: f32 = 0,
+    h: f32 = 0,
+    /// 0xRRGGBBAA.
+    fill: u32 = 0x000000ff,
+    parent: ?u16 = null,
+};
+
+/// The document as a design file keeps it.
+// ponytail: a JSON file in the studio's folder of the project, until
+// screens are saved as their ZON (#1).
+pub const Stored = struct {
+    nodes: std.ArrayList(StoredNode) = .empty,
+};
+
+/// `d` into `out` (its lists reused).
+pub fn store(d: *const Document, gpa: std.mem.Allocator, out: *Stored) !void {
+    for (out.nodes.items) |*n| n.name.deinit(gpa);
+    out.nodes.clearRetainingCapacity();
+    try out.nodes.ensureTotalCapacity(gpa, d.len);
+    for (d.nodes[0..d.len]) |*n| {
+        var name: std.ArrayList(u8) = .empty;
+        try name.appendSlice(gpa, n.name());
+        out.nodes.appendAssumeCapacity(.{
+            .kind = n.kind,
+            .name = name,
+            .x = n.rect.x,
+            .y = n.rect.y,
+            .w = n.rect.w,
+            .h = n.rect.h,
+            .fill = @as(u32, n.fill.r) << 24 | @as(u32, n.fill.g) << 16 | @as(u32, n.fill.b) << 8 | n.fill.a,
+            .parent = n.parent,
+        });
+    }
+}
+
+/// A design file's document (untrusted): past `max_nodes` cut, numbers
+/// that aren't finite 0 (others held within ±1e5), a parent that isn't
+/// an earlier frame none.
+pub fn fromStored(s: *const Stored) Document {
+    var d: Document = .{};
+    for (s.nodes.items) |n| {
+        const k = d.len;
+        const parent: ?u16 = if (n.parent) |pi| (if (pi < k and d.nodes[pi].kind == .frame) pi else null) else null;
+        const c = n.fill;
+        _ = d.add(n.kind, n.name.items, .{ .x = finite(n.x), .y = finite(n.y), .w = @max(0, finite(n.w)), .h = @max(0, finite(n.h)) }, .{ .r = @truncate(c >> 24), .g = @truncate(c >> 16), .b = @truncate(c >> 8), .a = @truncate(c) }, parent) catch break;
+    }
+    return d;
+}
+
+fn finite(v: f32) f32 {
+    return if (std.math.isFinite(v)) std.math.clamp(v, -1e5, 1e5) else 0;
+}
+
+/// A hash of what's drawn (not the selection): a change to it is an edit.
+pub fn hash(d: *const Document) u64 {
+    var h = std.hash.Wyhash.init(0);
+    for (d.nodes[0..d.len]) |*n| {
+        h.update(std.mem.asBytes(&n.kind));
+        h.update(n.name());
+        h.update(std.mem.asBytes(&n.rect));
+        h.update(&.{ n.fill.r, n.fill.g, n.fill.b, n.fill.a });
+        h.update(std.mem.asBytes(&n.parent));
+    }
+    return h.final();
+}
+
 nodes: [max_nodes]Node = undefined,
 len: u16 = 0,
 /// The node selected, if any.

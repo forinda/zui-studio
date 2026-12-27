@@ -82,11 +82,23 @@ build_opened: std.ArrayList(u8) = .empty,
 /// last add or remove in words, the package being added and
 /// `build.zig.zon` as it was before (put back if the add fails).
 pkg_open: bool = false,
+/// Preferences › Editing › Save Automatically.
+pref_autosave: bool = true,
 pkg_name: std.ArrayList(u8) = .empty,
 pkg_url: std.ArrayList(u8) = .empty,
 pkg_status: std.ArrayList(u8) = .empty,
 pkg_adding: std.ArrayList(u8) = .empty,
 pkg_before: ?[]u8 = null,
+/// The design as last saved or seen (`Document.hash`): another is an
+/// edit. Unsaved edits (autosave off), when autosave saves next,
+/// "Save Changes?" shown, the window closed by the app.
+doc_hash: ?u64 = null,
+unsaved: bool = false,
+save_due_ms: ?i64 = null,
+close_ask: bool = false,
+closed: bool = false,
+/// The failed save's info bar shown.
+save_bar: bool = false,
 /// Preferences: shown, its state, the Zig paths as typed.
 prefs_open: bool = false,
 prefs: w.Preferences = .{},
@@ -134,12 +146,14 @@ pub fn useSettings(app: *App, settings: zui.Settings) !void {
     app.settings = settings;
     try set(app.gpa, &app.pref_zig, settings.getString(setting_zig) orelse "");
     try set(app.gpa, &app.pref_zls, settings.getString(setting_zls) orelse "");
+    app.pref_autosave = settings.getBool(setting_autosave) orelse true;
     app.zig_owed = true;
 }
 
 /// The settings' keys.
 pub const setting_zig = "zig.path";
 pub const setting_zls = "zls.path";
+pub const setting_autosave = "autosave";
 
 pub fn deinit(app: *App) void {
     app.closeProject();
@@ -191,10 +205,10 @@ pub const Msg = union(enum) { action: []const u8 };
 fn actions(app: *const App, f: *zui.Ui.Frame) ![]zui.Action {
     return f.arena.dupe(zui.Action, &.{
         .{ .name = "new", .label = "New", .shortcut = .ctrl(.n) },
-        // ponytail: Open, Save, Undo and Redo are placeholders, disabled
-        // until saving as zui screens and zui.History land.
+        // ponytail: Open, Undo and Redo are placeholders, disabled until
+        // opening zui screens and zui.History land.
         .{ .name = "open", .label = "Open…", .shortcut = .ctrl(.o), .enabled = false },
-        .{ .name = "save", .label = "Save", .shortcut = .ctrl(.s), .enabled = false },
+        .{ .name = "save", .label = "Save", .shortcut = .ctrl(.s), .enabled = app.project != null },
         .{ .name = "undo", .label = "Undo", .shortcut = .ctrl(.z), .enabled = false },
         .{ .name = "redo", .label = "Redo", .shortcut = .{ .key = .z, .mods = .{ .ctrl = true, .shift = true } }, .enabled = false },
         .{ .name = "zoom_in", .label = "Zoom In", .shortcut = .ctrl(.equal), .enabled = app.zoom < max_zoom },
@@ -227,6 +241,21 @@ pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) !void {
     if (eql(u8, name, "build") or eql(u8, name, "run")) return app.startJob(f, if (eql(u8, name, "run")) .run else .build);
     if (eql(u8, name, "stop")) return app.stopJob();
     if (eql(u8, name, "packages")) app.pkg_open = app.project != null;
+    if (eql(u8, name, "save")) {
+        _ = app.saveNow();
+        return;
+    }
+    if (eql(u8, name, "close_save")) {
+        app.close_ask = false;
+        if (app.saveNow()) app.closeNow(f);
+        return;
+    }
+    if (eql(u8, name, "close_discard")) {
+        app.close_ask = false;
+        app.unsaved = false;
+        return app.closeNow(f);
+    }
+    if (eql(u8, name, "close_cancel")) app.close_ask = false;
     if (eql(u8, name, "pkg_add")) return app.addPackage(f);
     if (std.mem.startsWith(u8, name, "pkg_remove_")) return app.removePackage(f, name["pkg_remove_".len..]);
     if (eql(u8, name, "build_cancel")) app.build_ask = false;
@@ -319,6 +348,71 @@ fn pollJob(app: *App, f: *zui.Ui.Frame) void {
     if (!j.running()) return;
     _ = j.poll(app.gpa, s, f.exits, &app.build_output);
     if (j.running()) f.redrawIn(100) else if (j.kind == .fetch) app.fetched(f) else if (j.failed()) app.bringForward(build_panel);
+}
+
+/// Whether edits are saved a moment after they stop (a preference, on
+/// by default).
+fn autosave(app: *const App) bool {
+    return if (app.settings) |st| st.getBool(setting_autosave) orelse true else true;
+}
+
+/// A change to the design is an edit: copied into the project's design
+/// file, saved `save_delay_ms` later with autosave, else marked unsaved.
+fn keepDesign(app: *App, f: *zui.Ui.Frame) void {
+    const p = if (app.project) |*p| p else return;
+    const h = app.doc.hash();
+    if (app.doc_hash == null) app.doc_hash = h;
+    if (h != app.doc_hash.?) {
+        app.doc_hash = h;
+        app.doc.store(app.gpa, &p.design.value) catch |e| log.warn("the design not kept: {t}", .{e});
+        p.design.dirty = true;
+        if (app.autosave()) {
+            if (app.save_due_ms == null) app.save_due_ms = f.time_ms + p.design.opts.save_delay_ms;
+        } else app.unsaved = true;
+    }
+    // Autosave turned on with edits unsaved: saved as any edit.
+    if (app.unsaved and app.autosave() and app.save_due_ms == null) {
+        app.unsaved = false;
+        app.save_due_ms = f.time_ms + p.design.opts.save_delay_ms;
+    }
+    if (app.save_due_ms) |due| {
+        if (f.time_ms >= due) {
+            app.save_due_ms = null;
+            _ = app.saveNow();
+        } else f.redrawIn(@intCast(due - f.time_ms));
+    }
+}
+
+/// Saves the design now; a failure kept in the design's `save_error`
+/// and said in an info bar, the edits kept, tried again at the next
+/// change. Whether it saved.
+fn saveNow(app: *App) bool {
+    const p = if (app.project) |*p| p else return false;
+    app.doc.store(app.gpa, &p.design.value) catch |e| {
+        log.warn("the design not kept: {t}", .{e});
+        return false;
+    };
+    p.saveDesign() catch |e| {
+        log.info("the design not saved: {t}", .{e});
+        if (p.design.save_error == null) p.design.save_error = error.AccessDenied;
+        app.save_bar = true;
+        return false;
+    };
+    app.unsaved = false;
+    app.save_bar = false;
+    return true;
+}
+
+fn closeNow(app: *App, f: *zui.Ui.Frame) void {
+    app.closed = true;
+    f.closeWindow();
+}
+
+/// What the failed save's bar says.
+fn saveWords(app: *const App, ui: *Ui) []const u8 {
+    const p = app.project orelse return "";
+    const e = p.design.save_error orelse return "";
+    return ui.fmt("The design couldn't be saved ({t}). Your changes are kept here and saved again at the next change.", .{e});
 }
 
 /// Why Add can't be pressed now, in words; "" when it can.
@@ -451,6 +545,12 @@ fn openDiag(app: *App, f: *zui.Ui.Frame, index: []const u8) !void {
 /// manifest) and the Zig looked for again.
 fn preference(app: *App, name: []const u8) !void {
     const eql = std.mem.eql;
+    if (eql(u8, name, "pref_autosave")) {
+        const st = if (app.settings) |*st| st else return;
+        st.setBool(setting_autosave, app.pref_autosave) catch |e| return log.warn("autosave not kept: {t}", .{e});
+        st.save() catch |e| log.warn("the studio's settings not saved: {t}", .{e});
+        return;
+    }
     if (eql(u8, name, "pref_apply")) {
         // Only Apply takes what's typed: nothing typed on the way is
         // looked at, run or allowed.
@@ -721,6 +821,9 @@ pub fn openProject(app: *App, gpa: std.mem.Allocator, io: std.Io, path: []const 
     app.pan = .{ finiteOr(v.pan_x, 48), finiteOr(v.pan_y, 48) };
     app.layout = initial_layout;
     if (p.state.value.layout.items.len > 0) app.layout = withEveryPanel(w.DockLayout.parse(p.state.value.layout.items, &panels) catch initial_layout);
+    // The design as saved; none yet, the one shown stays.
+    if (p.design.value.nodes.items.len > 0) app.doc = .fromStored(&p.design.value);
+    app.doc_hash = null;
     const sel = p.state.value.selected;
     app.doc.select(if (sel) |k| (if (k < app.doc.len) @intCast(k) else null) else null);
     try set(gpa, &app.pref_zig_project, p.manifest.zig orelse "");
@@ -741,6 +844,12 @@ pub fn closeProject(app: *App) void {
     // What it built or runs ends with it.
     app.stopJob();
     app.job = null;
+    // Autosave's pending save made now.
+    if (app.save_due_ms != null) _ = app.saveNow();
+    app.save_due_ms = null;
+    app.unsaved = false;
+    app.save_bar = false;
+    app.doc_hash = null;
     p.close();
     app.project = null;
     app.pref_zig_project.clearRetainingCapacity();
@@ -766,7 +875,15 @@ fn keep(app: *const App, p: *Project) !void {
 
 /// Draws a frame of the window.
 pub fn build(app: *App, f: *zui.Ui.Frame) !void {
-    f.title = "zui Studio";
+    app.keepDesign(f);
+    f.title = if (app.unsaved) "• zui Studio" else "zui Studio";
+    if (f.close_requested) {
+        if (app.unsaved) app.close_ask = true else {
+            // Autosave's pending save first.
+            if (app.save_due_ms != null) _ = app.saveNow();
+            app.closeNow(f);
+        }
+    }
     try app.tookFolder(f);
     try app.lookForZig(f);
     app.pollJob(f);
@@ -790,6 +907,7 @@ fn screen(app: *const App, ui: *Ui) void {
             .{ .label = "Help", .items = &.{.{ .action = &acts[8] }} },
         }).set(.label, "Menu").set(.width, .grow).set(.height, row_h),
         ui.toolbar(&tools).set(.label, "Tools").set(.width, .grow).set(.height, row_h),
+        ui.infoBar(saveWords(app, ui), .save_bar).set(.severity, .@"error").set(.width, .grow),
         ui.dockLayout(.layout, &panels, panel).set(.width, .grow).set(.height, .grow),
         ui.custom(@constCast(app), status).set(.width, .grow).set(.height, .fixed(@round(f.theme.text_sizes.caption * 2))),
         ui.aboutDialog(.{
@@ -801,9 +919,19 @@ fn screen(app: *const App, ui: *Ui) void {
             .release_notes = "The first frame: docked panels, a canvas, layers and properties.",
         }, .about_open),
         newProjectDialog(app, ui),
-        ui.preferencesDialog(&pref_pages, .prefs_open, .prefs).mount(.{zigPage(app, ui)}),
+        ui.preferencesDialog(&pref_pages, .prefs_open, .prefs).mount(.{ zigPage(app, ui), editingPage(ui) }),
         zigAskDialog(app, ui),
         packagesDialog(app, ui),
+        ui.dialog("Save Changes?", .close_ask).set(.width, .fixed(420)).on(.close, .{ .action = "close_cancel" }).mount(.{
+            ui.column().set(.padding, .all(.lg)).set(.gap, .md).set(.width, .grow).mount(.{
+                ui.label("The design has changes that aren't saved. Save them before closing?").set(.wrap, true).set(.width, .grow),
+                ui.row().set(.gap, .sm).set(.width, .grow).set(.main_align, .end).mount(.{
+                    ui.button("Don't Save").on(.click, .{ .action = "close_discard" }),
+                    ui.button("Cancel").on(.click, .{ .action = "close_cancel" }),
+                    ui.button("Save").on(.click, .{ .action = "close_save" }),
+                }),
+            }),
+        }),
         ui.dialog("Stop the Running Build?", .build_ask).set(.width, .fixed(400)).on(.close, .{ .action = "build_cancel" }).mount(.{
             ui.column().set(.padding, .all(.lg)).set(.gap, .md).set(.width, .grow).mount(.{
                 ui.label("A build or run is still going. Stop it and start again?").set(.wrap, true).set(.width, .grow),
@@ -824,6 +952,9 @@ const pref_pages = [_]w.PreferencesPage{
         .{ .title = "ZLS" },
         .{ .title = "Apply" },
     } },
+    .{ .name = "editing", .title = "Editing", .rows = &.{
+        .{ .title = "Save Automatically", .subtitle = "Edits saved a moment after they stop" },
+    } },
 };
 
 /// Use This Project's Zig?: a cloned project's manifest may name any
@@ -843,6 +974,13 @@ fn zigAskDialog(app: *const App, ui: *Ui) Ui.Node {
 }
 
 /// Preferences › Zig: the Zig found and its version, the paths chosen.
+/// Preferences › Editing.
+fn editingPage(ui: *Ui) Ui.Node {
+    return ui.preferencesGroup("Saving").mount(.{
+        ui.switchRow("Save Automatically", .pref_autosave).set(.subtitle, "Edits saved a moment after they stop").on(.change, .{ .action = "pref_autosave" }),
+    }).node();
+}
+
 fn zigPage(app: *const App, ui: *Ui) Ui.Node {
     const words = zigWords(app, ui.f);
     const project = if (app.project) |p|
