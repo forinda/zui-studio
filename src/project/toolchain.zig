@@ -583,8 +583,9 @@ test "a probe takes the first usable Zig; each problem said in words" {
     try p.start(&s, testing.io, .{ .project = try tmpPath(&t, &b2, "good/zig"), .global = try tmpPath(&t, &b1, "old/zig") }, .{}, null);
     try settle(&p, &s);
     try testing.expect(p.usable() != null);
-    // Nothing chosen and nothing found.
-    try p.start(&s, testing.io, .{}, .{}, null);
+    // Nothing chosen and nothing found (the system's folders not looked in).
+    var b3: [128]u8 = undefined;
+    try p.start(&s, testing.io, .{}, .{ .root = try tmpPath(&t, &b3, "root") }, null);
     try testing.expectStringStartsWith(said(p.result.?, &msg), "No Zig found");
 }
 
@@ -631,7 +632,8 @@ test "a probe of what's found passes over the wrong versions to a usable one" {
     defer s.deinit();
     var p: Probe = .init(testing.allocator);
     defer p.deinit(&s);
-    try p.start(&s, testing.io, .{}, .{ .path = path }, null);
+    var rb: [128]u8 = undefined;
+    try p.start(&s, testing.io, .{}, .{ .path = path, .root = try tmpPath(&t, &rb, "root") }, null);
     try settle(&p, &s);
     try testing.expect(std.mem.endsWith(u8, p.usable().?, "b/zig"));
 }

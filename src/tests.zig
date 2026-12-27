@@ -25,7 +25,10 @@ const Studio = struct {
     fn init() Studio {
         var ui = zui.Ui.init(gpa);
         ui.confirm_close = true;
-        return .{ .ui = ui, .app = App.init(gpa) catch @panic("out of memory") };
+        var app = App.init(gpa) catch @panic("out of memory");
+        // No system folder looked in: a Zig installed there changes nothing.
+        app.places = .{ .root = "/dev/null/none" };
+        return .{ .ui = ui, .app = app };
     }
 
     fn deinit(s: *Studio) void {
@@ -399,13 +402,14 @@ fn openPreferences(s: *Studio) !void {
     _ = try s.find(.{ .role = .dialog, .label = "Preferences" });
 }
 
-/// A studio whose settings are in `t`, Zig looked for on `path` only.
+/// A studio whose settings are in `t`, Zig looked for on `path` only
+/// (the system's folders under a root that can't exist: none of them).
 fn studioIn(t: *testing.TmpDir, path: []const u8) !Studio {
     var s: Studio = .init();
     var b: [128]u8 = undefined;
     const dir = try std.fmt.bufPrint(&b, ".zig-cache/tmp/{s}/config", .{t.sub_path});
     try s.app.useSettings(try zui.Settings.load(gpa, testing.io, dir, "settings.conf"));
-    s.app.places = .{ .path = path };
+    s.app.places = .{ .path = path, .root = "/dev/null/none" };
     s.ui.reduced_motion = true;
     return s;
 }
