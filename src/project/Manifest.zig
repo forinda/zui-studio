@@ -88,6 +88,9 @@ single_instance: bool = false,
 url_schemes: []const []const u8 = &.{},
 packages: []const Package = &.{},
 plugins: []const Plugin = &.{},
+/// The Zig this project builds with, overriding the studio's choice
+/// (its path, absolute or from the project's folder); null: the studio's.
+zig: ?[]const u8 = null,
 
 /// Frees what `load` read.
 pub fn deinit(m: *Manifest) void {
@@ -196,6 +199,7 @@ pub fn write(m: *const Manifest, w: *std.Io.Writer) std.Io.Writer.Error!void {
     if (m.url_schemes.len > 0) try top.field("url_schemes", m.url_schemes, .{});
     if (m.packages.len > 0) try top.field("packages", m.packages, .{});
     if (m.plugins.len > 0) try top.field("plugins", m.plugins, .{});
+    if (m.zig) |z| try top.field("zig", z, .{});
     try top.end();
     try w.writeByte('\n');
 }
@@ -216,6 +220,7 @@ const V1 = struct {
     url_schemes: []const []const u8 = &.{},
     packages: []const Package = &.{},
     plugins: []const Plugin = &.{},
+    zig: ?[]const u8 = null,
 };
 
 /// A window as format 1 holds it, its name the field's.
@@ -393,7 +398,10 @@ const Cx = struct {
             .url_schemes = v.url_schemes,
             .packages = v.packages,
             .plugins = v.plugins,
+            .zig = v.zig,
         };
+        if (v.zig) |z| if (z.len == 0 or z.len > max_path or !std.unicode.utf8ValidateSlice(z) or !noControls(z))
+            return cx.failAt(&.{.{ .field = "zig" }}, "expected the path of a zig program", .{});
         if (v.url_schemes.len > max_schemes) return cx.failAt(&.{.{ .field = "url_schemes" }}, "more than {d} URL schemes", .{max_schemes});
         for (v.url_schemes, 0..) |scheme, i| if (!zui.portal.application.validScheme(scheme))
             return cx.failAt(&.{ .{ .field = "url_schemes" }, .{ .index = i } }, "a URL scheme is reverse DNS, as \"org.example.notes\"", .{});
@@ -513,7 +521,13 @@ pub fn validAppId(id: []const u8) bool {
 // ponytail: zui's screen files have the same check (`builder/screen.zig`'s
 // `shallow`), not public; this one is the manifest's own until zui
 // exports it (z-ui gap).
-fn shallow(src: [:0]const u8, at: *usize) error{ TooDeep, Malformed }!void {
+pub fn shallow(src: [:0]const u8, at: *usize) error{ TooDeep, Malformed }!void {
+    return shallowWith(src, at, false);
+}
+
+/// `shallow`, and with `signed` a `-` before a number too (the studio's
+/// clipboard nodes, whose places may be negative).
+pub fn shallowWith(src: [:0]const u8, at: *usize, signed: bool) error{ TooDeep, Malformed }!void {
     var tokens: std.zig.Tokenizer = .init(src);
     var depth: usize = 0;
     var after_period = false;
@@ -534,6 +548,10 @@ fn shallow(src: [:0]const u8, at: *usize) error{ TooDeep, Malformed }!void {
                 } else return error.Malformed;
             },
             .number_literal => if (word.len > max_number) return error.Malformed,
+            .minus => {
+                const n = tokens.next();
+                if (!signed or n.tag != .number_literal or n.loc.end - n.loc.start > max_number) return error.Malformed;
+            },
             .period, .equal, .comma, .string_literal, .multiline_string_literal_line, .doc_comment, .container_doc_comment => {},
             else => return error.Malformed,
         }
@@ -558,6 +576,7 @@ const sample =
     \\    .url_schemes = .{"org.example.notes"},
     \\    .packages = .{.{ .dep = "sqlite", .module = "sqlite" }},
     \\    .plugins = .{.{ .dep = "zui_markdown", .step = "markdownSet", .from = "docs" }},
+    \\    .zig = "/opt/zig-0.17.0/zig",
     \\}
     \\
 ;
@@ -588,6 +607,7 @@ test "a manifest reads as written, and writes the same bytes again" {
     try testing.expectEqualStrings("org.example.notes", m.url_schemes[0]);
     try testing.expectEqualStrings("sqlite", m.packages[0].module);
     try testing.expectEqualStrings("markdownSet", m.plugins[0].step);
+    try testing.expectEqualStrings("/opt/zig-0.17.0/zig", m.zig.?);
 
     const once = try written(&m);
     defer testing.allocator.free(once);
@@ -686,6 +706,9 @@ test "hostile manifests are refused with their line and column" {
     try expectRefused(doc("1", good_id, one_window, ".packages = .{ .{ .dep = \"\", .module = \"m\" } },\n"), error.Invalid, "\"\"");
     try expectRefused(doc("1", good_id, one_window, ".plugins = .{ .{ .dep = \"p\", .step = \"set\", .from = \"../docs\" } },\n"), error.Invalid, "\"../docs\"");
     try expectRefused(doc("1", good_id, one_window, ".plugins = .{ .{ .dep = \"p\", .step = \"a b\", .from = \"docs\" } },\n"), error.Invalid, "\"a b\"");
+    try expectRefused(doc("1", good_id, one_window, ".zig = \"\",\n"), error.Invalid, "\"\"");
+    try expectRefused(doc("1", good_id, one_window, ".zig = \"a\\x00b\",\n"), error.Invalid, "\"a\\x00");
+    try expectRefused(doc("1", good_id, one_window, ".zig = \"a\\nb\",\n"), error.Invalid, "\"a\\n");
     try expectRefused(doc("0", good_id, one_window, ""), error.Invalid, "0");
     try expectRefused(doc("2", good_id, one_window, ""), error.TooNew, "2");
     try expectRefused(".{ .id = \"org.example.notes\" }", error.Invalid, ".{");

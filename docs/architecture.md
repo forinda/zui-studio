@@ -116,6 +116,7 @@ Read and written by `src/project/Manifest.zig` (`Manifest.load`, `write`):
 | `.url_schemes` | strings | none | reverse DNS schemes (zui's `validScheme`), at most 16 |
 | `.packages` | `.{ .dep, .module }`s | none | `dep` as `build.zig.zon` names it; `module` a Zig identifier, each once, not `zui` or `project` (the generated build file's own); at most 256 |
 | `.plugins` | `.{ .dep, .step, .from }`s | none | `dep` as `build.zig.zon` names it, `step` a Zig identifier, `from` a path; at most 64 |
+| `.zig` | string | none (the studio's choice) | the Zig this project builds with, overriding the studio's (Preferences › Zig): a program's path, 1 to 1024 bytes of UTF-8 without control characters |
 
 A path is inside the project: 1 to 1024 bytes, relative, `/` between folders, no `..` part, no `\`, `:` or NUL. A
 dependency's name is 1 to 255 printable ASCII bytes, no space, `"` or `\`. The file is at most 64 KiB, and so is what
@@ -168,7 +169,10 @@ first frame headless; `testdata/bad_screen` must fail with the screen file named
 ### New Project
 
 File › New Project… (Ctrl+Shift+N) asks a name, an app id (`org.example.` and the name's letters and digits,
-following the name until edited) and the project's folder (typed, or the folder chooser portal's), checked by
+following the name until edited) and the project's folder: `<root>/<folder name>` by default, following the name
+until edited too (the root the settings' `projects.root`, else `$HOME/ZuiStudioProjects`; no `$HOME`: empty; the
+folder name the name's letters, digits and other scripts, the rest one `-`), typed, or picked in the folder chooser
+portal (opened in the root; the folder picked is the parent), the root made 0700 on Create. It's checked by
 `zui.Form` rules (the id by zui's app id rule, said in words). `src/project/starter.zig` writes the starter: `zui.zon`,
 a short `build.zig` calling `zui_project.add`, `build.zig.zon` (zui at the studio's own version, read from the
 studio's `build.zig.zon`; a package name and fingerprint made from the name), `build/zui_project.zig`, `src/main.zig`
@@ -195,6 +199,41 @@ studio's `zig build test` writes a starter and builds and tests it offline as th
   frame; output streamed into a Build panel; `file:line:col: error:` lines clickable (opening the screen or source).
 - Uses the Zig chosen in the toolchain settings (studio#37), checked to be 0.17.
 
+### The Zig toolchain
+
+`src/project/toolchain.zig`. The Zig used is the project's `.zig` if it names one, else the path chosen for all
+projects (`zig.path` in the studio's `zui.Settings`, `settings.conf` in its config folder; `zls.path` beside it,
+kept for editors), else the first usable one found on `PATH`, then in `~/.local/bin`, `~/zig*` (newest name first),
+`~/.zvm/bin`, `/usr/local/bin`, `/opt/zig*`. Each is checked by running `zig version` through `Sources.spawn`, polled
+each frame (never waited on), stopped after 3 seconds: usable when it prints 0.17.x no older than the project's
+`minimum_zig_version`. Preferences › Zig (Ctrl+,) shows it and its version, or what's wrong in words: none found,
+not there, not a program, a failed run, no version, not a version, another version, older than the project asks,
+no answer. Changing a path looks again at once.
+
+A project's `.zig` is untrusted (a cloned project's manifest may name any program): it is never run until the
+person allows it. Opening a project naming one asks "Use This Project's Zig?" (Allow, Don't Allow); until then, and
+after a no, the Zig for all projects or the one found is used. A yes is kept in the studio's own settings (never in
+the project), under a key made from the project's canonical folder and the exact `.zig` value, together with the
+program's real path and a SHA-256 of its contents; either changing asks again, and both are checked again just before
+each run (the probe's and every Build and Run, which spawn the checked real path, never the link: `Probe.usableVerified`). A program inside the project's folder (a clone can change it) is allowed for the session only, never kept.
+Preferences' paths take effect only on Apply: nothing typed on the way is looked at, run or allowed; a project path
+applied is the person's yes, given only once it is written to the manifest. A relative value is made whole from the
+project's folder before it is looked at or run; a bare name (`zig`) is never looked up on `PATH` nor run.
+`zig version`'s output is read a bounded amount each poll, the deadline checked first; past 256 bytes it isn't
+Zig and is stopped at once.
+
+
+### Build and Run
+
+The Build panel (a dock panel under the canvas; a layout kept before it was there gets it there) has Build (Ctrl+B),
+Run (F5) and Stop (Shift+F5), also in the Run menu, disabled with a reason until a project and a usable Zig are there.
+Build and Run regenerate `build/zui_project.zig` first, then run `zig build` or `zig build run` with the chosen Zig in
+the project's folder (`build_run.Job`). zui's `Sources.spawn` has no working directory or process group, so the job
+is `/bin/sh -c 'cd -- "$1" && exec setsid "$@"'`: its first line names its pid, which is its process group's, and Stop
+kills the whole group (a run's own children too). Output from stdout and stderr is kept to 1 MiB, the rest cut, and read at most 64 KiB from each a poll (the final read after the exit too), so output that never stops can't hold the frame's thread; Zig's
+`path:line:col: error:` lines are listed above it as buttons opening the file with the desktop's app (the line is
+lost: a source view comes later). A Build or Run while one is going asks "Stop the Running Build?" first. A failed
+build brings the panel forward. Closing the project stops what it started.
 ### Plugins (seam now, editor plugins later)
 
 - Build-time plugins: in the format now (`.plugins`), as above.
@@ -221,3 +260,56 @@ save. Opening the project already open saves the studio's state for it first, so
 
 - The Build panel's look; error-line parsing beyond `file:line:col: error:`.
 - Whether Add Package can also take a local path (`.path` dependencies).
+
+### Packages
+
+Project › Packages… (Ctrl+Shift+P) lists the project's packages, each with a Remove button, and adds one from a
+name and a URL. The name is refused before anything runs when it isn't a Zig identifier, is the studio's or zui's
+own (`zui`, `project`, `z_ui`), or a package or dependency of that name is there; the URL when it's empty, has
+spaces or control characters, or starts with `-`. Then `zig fetch --save=<name> <url>` runs with the chosen Zig
+(checked again first) in the project's folder as a Build does, its output in the Build panel; the download, the
+hash and the cache are Zig's. When it succeeds and the hash it saved is a package's (not `N-V-__`, which is what
+Zig gives something without a `build.zig.zon`), `zui.zon` gets `.{ .dep = name, .module = name }` and the build file
+is made again; otherwise `build.zig.zon` is put back as it was (kept in memory before the fetch) and Zig's own error
+is said. Both files are edited as text, not written again from what was read, so the person's formatting stays:
+removing a package takes its entry (or the `.packages` line with its last entry) out of `zui.zon` and its
+dependency's lines out of `build.zig.zon`, leaving both as they were before it was added.
+
+Both files are untrusted: before Zig's parser sees one, its tokens are checked to be ZON's and its nesting bounded
+(the manifest's check); one that isn't refuses an add or a remove, said in words, and is never changed.
+
+Limits: the module is named as the package (another name is an edit of `zui.zon`); a URL is passed to Zig as
+typed, so a `file://` URL or a local path works too; what Zig put under the project's `zig-pkg/` for a refused
+fetch stays there.
+
+### Saving the design
+
+The design is saved for the person a moment (one second) after an edit, the preference Preferences › Editing ›
+Save Automatically, on by default. An edit is any change to what the document draws (`Document.hash`: kinds, names,
+rects, fills, parents; not the selection). The design goes to `.zui-studio/design.json` in the project (zui's
+`Persisted`: a temporary file, synced, renamed over it; `.zui-studio` and both of its files checked not to be links
+before each save, as the studio's state is), and comes back when the project opens. With autosave off the window's
+title starts with "• " while edits aren't saved, File › Save (Ctrl+S) saves, and closing asks "Save Changes?"
+(Save, Don't Save, Cancel) through `Ui.confirm_close`; with it on, a pending save is made before the window closes
+or the project does. A save that fails is said in an info bar over the canvas; the edits stay in the window and are
+saved again at the next change. Save changes nothing else, so it's no undo step; the debug server's `fire` reaches
+it as any action.
+
+Limits: the design file is a stand-in, a JSON of the document's nodes (numbers held within ±100,000, parents only
+earlier frames, at most 256 nodes), until screens are saved as their ZON (#1).
+
+### Editing nodes
+
+Edit has Delete (Delete), Duplicate (Ctrl+D: offset by 10 px, the copy selected), Cut, Copy and Paste (Ctrl+X, C,
+V); a frame goes with everything in it. Each of them is one undo step (`zui.History` of whole-document snapshots;
+Undo Ctrl+Z, Redo Ctrl+Shift+Z). Copy puts the nodes on the clipboard as ZON under the studio's own type
+`application/x.zui-studio.nodes+zon` (kind, name, rect, fill, parent as an index into the list), the same text as
+plain text for other apps. Paste takes the studio's nodes (from this window or another) placed at the view's top-left,
+a little in, keeping their names, fills and frames; else plain text, as a text node named by its first line. The
+pasted ZON is untrusted: its tokens and nesting checked before Zig's parser (a `-` before a number allowed), at most
+what fits in the document, numbers held within ±100,000, a parent only an earlier frame of the paste.
+
+Limits: moves and property edits aren't undo steps yet (#2); no PNG of the nodes rides along for other apps
+(drawing nodes off the window, `Ui.toBitmap`, is newer than zui v0.15.0); a pasted image isn't imported (the
+asset panel's work).
+
