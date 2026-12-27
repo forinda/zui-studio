@@ -23,4 +23,5 @@ pub fn main(init: std.process.Init) !void {
 test {
     _ = @import("Document.zig");
     _ = @import("tests.zig");
+    _ = @import("project/Manifest.zig");
 }

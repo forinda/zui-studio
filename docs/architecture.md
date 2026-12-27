@@ -98,6 +98,30 @@ unknown fields refused with line and column, paths inside the project only: no `
 
 Version, package name and dependency URLs/hashes stay in `build.zig.zon`, not duplicated.
 
+Read and written by `src/project/Manifest.zig` (`Manifest.load`, `write`):
+
+| Field | Type | Default | Rules |
+|---|---|---|---|
+| `.format` | integer | (required) | 1 now; an older one upgraded a step at a time, a newer one refused (`TooNew`), the file left alone |
+| `.id` | string | (required) | zui's app id rules: reverse DNS, two or more parts of `A-Z a-z 0-9 _ -`, none starting with a digit |
+| `.name` | string | (required) | 1 to 255 bytes of UTF-8, no control characters |
+| `.icon` | path | none | |
+| `.windows` | windows by name | (required, one at least) | names Zig identifiers, once each; the first is the main window |
+| a window's `.title` | string | the app's name | as `.name`, may be empty |
+| a window's `.screen` | path | (required) | |
+| a window's `.size` | `.{ w, h }` | `.{ 800, 600 }` | sides 1 to 16384 |
+| a window's `.min_size` | `.{ w, h }` | `.{ 0, 0 }` (none) | no bigger than `.size` |
+| `.screens`, `.styles`, `.assets`, `.icons` | path | `"screens"`, `"styles/app.zon"`, `"assets"`, `"icons"` | |
+| `.single_instance` | bool | false | |
+| `.url_schemes` | strings | none | reverse DNS schemes (zui's `validScheme`), at most 16 |
+| `.packages` | `.{ .dep, .module }`s | none | `dep` as `build.zig.zon` names it; `module` a Zig identifier, each once |
+| `.plugins` | `.{ .dep, .step, .from }`s | none | `step` a Zig identifier, `from` a path |
+
+A path is inside the project: relative, `/` between folders, no `..` part, no `\`, `:` or NUL. The file is at most
+64 KiB, braces at most 8 deep, only ZON's tokens; unknown fields, a name twice and wrong types are refused by ZON's
+parser, every refusal with its line and column (zui's `builder.Problem`). Written, fields come in the table's order
+and those at their defaults are left out, so a file written and read again writes the same bytes.
+
 ### The generated build file
 
 `build/zui_project.zig` exports `pub fn add(b: *std.Build, exe: *std.Build.Step.Compile, opts) void`, which:

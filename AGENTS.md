@@ -31,6 +31,7 @@ Run both checks before calling work done. Tests never open a window: they drive
 | `src/App.zig` | the app's state and window: menu bar, toolbar of tools (checkable actions), the dock layout of panels (`zui.builder.dockLayout`), Layers (a tree list), Assets, Properties (number fields, a color button), status bar |
 | `src/canvas.zig` | the canvas: drawing the document at zoom and pan, selection, Move drags, shape tools draw, Hand pans |
 | `src/Document.zig` | the document model, plain data, no UI: nodes (kind, name, rect, fill, parent), add, select, hit test, move, layer order |
+| `src/project/Manifest.zig` | a project's manifest, `zui.zon`, plain data, no UI: `load` (untrusted: bounded, ZON's tokens only, unknown fields, ids, paths leaving the project, names twice refused with line and column, zui's `builder.Problem`), `write` (defaults left out, the same bytes again), older formats upgraded a step at a time (`readFile`), a newer one `TooNew` |
 | `src/tests.zig` | headless tests: panels, selection, Properties, drags, tools, accessibility audit, golden |
 | `testdata/` | goldens (`studio.png`) |
 | `docs/architecture.md` | the architecture of a zui Studio project: the layout on disk, the `zui.zon` manifest, the generated `build/zui_project.zig` and `project` module, packages through `zig fetch`, Build and Run, build-time and (later) editor plugins |
