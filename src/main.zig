@@ -24,6 +24,7 @@ pub fn main(init: std.process.Init) !void {
     defer app.deinit();
     const env = init.environ_map;
     app.places = .{ .path = env.get("PATH") orelse "", .home = env.get("HOME") };
+    app.home = env.get("HOME");
     if (zui.paths.dirs(gpa, env, app_id)) |dirs_| {
         var dirs = dirs_;
         defer dirs.deinit(gpa);

@@ -57,6 +57,14 @@ new_auto_id: std.ArrayList(u8) = .empty,
 new_note: std.ArrayList(u8) = .empty,
 new_confirmed: std.ArrayList(u8) = .empty,
 new_choosing: ?u32 = null,
+/// The folder the name last gave (it follows the name until the person
+/// edits it), and the parent a folder dialog picked (none: the root).
+new_auto_folder: std.ArrayList(u8) = .empty,
+new_parent: std.ArrayList(u8) = .empty,
+/// The home folder (`$HOME`, borrowed); null: none, no default folder.
+home: ?[]const u8 = null,
+/// Where `chooserOptions`' root is written.
+root_buf: [std.fs.max_path_bytes]u8 = undefined,
 /// Where Zig is looked for (`main` fills it from the environment).
 places: toolchain.Places = .{},
 /// The studio's own settings (`zui.Settings`, in its config folder);
@@ -167,12 +175,14 @@ pub fn useSettings(app: *App, settings: zui.Settings) !void {
 pub const setting_zig = "zig.path";
 pub const setting_zls = "zls.path";
 pub const setting_autosave = "autosave";
+/// Where new projects go, each in a folder of its name.
+pub const setting_projects_root = "projects.root";
 
 pub fn deinit(app: *App) void {
     app.closeProject();
     app.history.deinit();
     app.new_form.deinit();
-    for ([_]*std.ArrayList(u8){ &app.new_auto_id, &app.new_note, &app.new_confirmed, &app.pref_zig, &app.pref_zig_project, &app.pref_zls, &app.zig_session_record, &app.build_output, &app.build_opened, &app.pkg_name, &app.pkg_url, &app.pkg_status, &app.pkg_adding }) |l| l.deinit(app.gpa);
+    for ([_]*std.ArrayList(u8){ &app.new_auto_id, &app.new_auto_folder, &app.new_parent, &app.new_note, &app.new_confirmed, &app.pref_zig, &app.pref_zig_project, &app.pref_zls, &app.zig_session_record, &app.build_output, &app.build_opened, &app.pkg_name, &app.pkg_url, &app.pkg_status, &app.pkg_adding }) |l| l.deinit(app.gpa);
     if (app.pkg_before) |bytes| app.gpa.free(bytes);
     app.prefs.deinit(app.gpa);
     app.zig.deinit(app.sources);
@@ -895,7 +905,7 @@ fn newProject(app: *App, f: *zui.Ui.Frame, name: []const u8) !void {
     const v = &app.new_form.values;
     if (eql(u8, name, "new_project")) {
         try app.new_form.reset(.{});
-        for ([_]*std.ArrayList(u8){ &app.new_auto_id, &app.new_note, &app.new_confirmed }) |l| l.clearRetainingCapacity();
+        for ([_]*std.ArrayList(u8){ &app.new_auto_id, &app.new_auto_folder, &app.new_parent, &app.new_note, &app.new_confirmed }) |l| l.clearRetainingCapacity();
         app.new_open = true;
     } else if (eql(u8, name, "new_name")) {
         // The id follows the name while it is the one the name gave.
@@ -905,8 +915,10 @@ fn newProject(app: *App, f: *zui.Ui.Frame, name: []const u8) !void {
             try set(app.new_form.gpa, &v.id, id);
             try set(app.gpa, &app.new_auto_id, id);
         }
+        // So does the folder.
+        if (eql(u8, v.folder.items, app.new_auto_folder.items)) try app.followName();
     } else if (eql(u8, name, "new_choose")) {
-        app.new_choosing = f.chooseFile(.folder, .{ .title = "A Folder for the Project", .accept_label = "_Choose" }) catch |e| blk: {
+        app.new_choosing = f.chooseFile(.folder, app.chooserOptions()) catch |e| blk: {
             try app.say("No folder dialog here ({t}): type the folder's path.", .{e});
             break :blk null;
         };
@@ -943,6 +955,7 @@ fn createProject(app: *App, f: *zui.Ui.Frame) !void {
         return;
     }
     const existing: starter.Existing = if (std.mem.eql(u8, path, app.new_confirmed.items)) .add_beside else .refuse;
+    app.makeRoot(io, path);
     var left: starter.Leftover = .{};
     starter.create(app.gpa, io, path, .{ .name = v.name.items, .id = v.id.items, .left = &left }, existing) catch |e| return switch (e) {
         error.PartlyInstalled => app.say("The project couldn't be added to “{s}”, and these of its files couldn't be taken back out: {s}. Remove them by hand.", .{ path, left.names() }),
@@ -965,8 +978,54 @@ fn tookFolder(app: *App, f: *zui.Ui.Frame) !void {
     const id = app.new_choosing orelse return;
     for (f.chosen) |c| if (c.id == id) {
         app.new_choosing = null;
-        if (c.result == .chosen and c.paths.len > 0) try set(app.new_form.gpa, &app.new_form.values.folder, c.paths[0]);
+        if (c.result == .chosen and c.paths.len > 0) try app.tookParent(c.paths[0]);
     };
+}
+
+/// Where new projects go: the settings' `projects.root`, else
+/// `$HOME/ZuiStudioProjects`; null with neither. `buf` holds it.
+fn projectsRoot(app: *const App, buf: []u8) ?[]const u8 {
+    if (app.settings) |st| if (st.getString(setting_projects_root)) |r| if (r.len > 0) return r;
+    const home = app.home orelse return null;
+    if (home.len == 0) return null;
+    return std.fmt.bufPrint(buf, "{s}/ZuiStudioProjects", .{std.mem.trimEnd(u8, home, "/")}) catch null;
+}
+
+/// The folder dialog's options: opened in the parent picked, else the root.
+pub fn chooserOptions(app: *App) zui.Ui.FileChooser {
+    const at: []const u8 = if (app.new_parent.items.len > 0) app.new_parent.items else app.projectsRoot(&app.root_buf) orelse "";
+    return .{ .title = "A Folder for the Project", .accept_label = "_Choose", .current_folder = at };
+}
+
+/// A folder picked in the dialog: the parent, the name's folder in it,
+/// still following the name.
+pub fn tookParent(app: *App, parent: []const u8) !void {
+    try set(app.gpa, &app.new_parent, parent);
+    try app.followName();
+}
+
+/// The Folder field as the name gives it: `<parent or root>/<folder
+/// name>`; empty with no name or no root.
+fn followName(app: *App) !void {
+    const v = &app.new_form.values;
+    var nb: [starter.max_folder_name]u8 = undefined;
+    const leaf = starter.folderName(&nb, v.name.items);
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const base: ?[]const u8 = if (app.new_parent.items.len > 0) app.new_parent.items else app.projectsRoot(&rb);
+    v.folder.clearRetainingCapacity();
+    if (leaf.len > 0) if (base) |b| try v.folder.print(app.new_form.gpa, "{s}/{s}", .{ std.mem.trimEnd(u8, b, "/"), leaf });
+    try set(app.gpa, &app.new_auto_folder, v.folder.items);
+}
+
+/// The root made (0700, as the studio's other folders) when the folder
+/// for a new project is in it.
+fn makeRoot(app: *const App, io: std.Io, folder: []const u8) void {
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = app.projectsRoot(&rb) orelse return;
+    const r = std.mem.trimEnd(u8, root, "/");
+    if (!std.mem.startsWith(u8, folder, r) or folder.len <= r.len or folder[r.len] != '/') return;
+    if (std.fs.path.dirname(r)) |parent| std.Io.Dir.cwd().createDirPath(io, parent) catch {};
+    std.Io.Dir.cwd().createDir(io, r, .fromMode(0o700)) catch |e| if (e != error.PathAlreadyExists) log.info("{s} not made: {t}", .{ r, e });
 }
 
 /// Opens the project in folder `path` (closing the one open), the

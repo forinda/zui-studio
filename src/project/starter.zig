@@ -100,6 +100,42 @@ pub fn packageName(buf: *[max_package_name]u8, name: []const u8) []const u8 {
     return buf[0..n];
 }
 
+/// The longest folder name `folderName` makes.
+pub const max_folder_name = 64;
+
+/// A folder for a project named `name`: its letters, digits, `_`, `.`
+/// and other scripts' characters kept; spaces and anything else a path
+/// can't hold (or shouldn't: `/`, `\`, `:`, controls...) one `-`; none
+/// leading, none trailing, no leading `.`; cut on a character at
+/// `max_folder_name`. Empty when nothing is left.
+pub fn folderName(buf: *[max_folder_name]u8, name: []const u8) []const u8 {
+    var n: usize = 0;
+    var dash = false;
+    var i: usize = 0;
+    while (i < name.len) {
+        const c = name[i];
+        const len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+        const whole = len > 1 and i + len <= name.len and if (std.unicode.utf8Decode(name[i..][0..len])) |cp| cp >= 0xa0 else |_| false;
+        const keep = whole or std.ascii.isAlphanumeric(c) or c == '_' or (c == '.' and n > 0);
+        if (!keep) {
+            dash = n > 0;
+            i += if (whole) len else 1;
+            continue;
+        }
+        const step: usize = if (whole) len else 1;
+        if (n + @intFromBool(dash) + step > buf.len) break;
+        if (dash) {
+            buf[n] = '-';
+            n += 1;
+            dash = false;
+        }
+        @memcpy(buf[n..][0..step], name[i..][0..step]);
+        n += step;
+        i += step;
+    }
+    return buf[0..n];
+}
+
 /// The longest id `idFromName` makes.
 pub const max_id = 64;
 
@@ -629,4 +665,21 @@ test "a failure halfway leaves no half project" {
     defer locked.setPermissions(testing.io, .fromMode(0o700)) catch {};
     try testing.expectError(error.AccessDenied, create(testing.allocator, testing.io, try tmpPath(&t, &buf, "locked/notes"), test_opts, .refuse));
     try testing.expectEqual(0, try entries(&t, "locked"));
+}
+
+test "a folder name from a name: spaces and what a path can't hold as -, none from nothing" {
+    var b: [max_folder_name]u8 = undefined;
+    try testing.expectEqualStrings("My-Notes", folderName(&b, "My Notes"));
+    try testing.expectEqualStrings("a-b-c", folderName(&b, "  a / b\\:c?  "));
+    try testing.expectEqualStrings("Notizbüch", folderName(&b, "Notizbüch"));
+    try testing.expectEqualStrings("", folderName(&b, "///"));
+    try testing.expectEqualStrings("", folderName(&b, ".."));
+    try testing.expectEqualStrings("x", folderName(&b, ".x"));
+    try testing.expectEqualStrings("", folderName(&b, ""));
+    const long: [200]u8 = @splat('x');
+    try testing.expectEqual(@as(usize, max_folder_name), folderName(&b, &long).len);
+    // Cut on a character.
+    var many: [100]u8 = undefined;
+    for (0..50) |k| @memcpy(many[2 * k ..][0..2], "é");
+    try testing.expect(std.unicode.utf8ValidateSlice(folderName(&b, &many)));
 }

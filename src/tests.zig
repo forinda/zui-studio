@@ -1229,3 +1229,59 @@ test "a fetch stopped puts build.zig.zon back as it was" {
     try testing.expectEqualStrings(zon_before, try t.dir.readFile(testing.io, "proj/build.zig.zon", &rb));
     try testing.expect(std.mem.indexOf(u8, s.app.pkg_status.items, "wasn't added") != null);
 }
+
+fn folderValue(s: *Studio) ![]const u8 {
+    return (try s.find(.{ .role = .text_input, .label = "Folder" })).value;
+}
+
+test "New Project's folder: <home>/ZuiStudioProjects/<name>, following the name until edited; the dialog opens in the root, a folder picked there the parent; the root made on Create" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var s: Studio = .init();
+    defer s.deinit();
+    defer s.app.closeProject();
+    s.ui.reduced_motion = true;
+    var hb: [128]u8 = undefined;
+    const home = try std.fmt.bufPrint(&hb, ".zig-cache/tmp/{s}/home", .{t.sub_path});
+    try t.dir.createDirPath(testing.io, "home");
+    s.app.home = home;
+    var wb: [256]u8 = undefined;
+    try openNewProject(&s);
+    try testing.expectEqualStrings("", try folderValue(&s));
+    try typeInto(&s, "Name", "My Notes");
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&wb, "{s}/ZuiStudioProjects/My-Notes", .{home}), try folderValue(&s));
+    try typeInto(&s, "Name", " Two");
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&wb, "{s}/ZuiStudioProjects/My-Notes-Two", .{home}), try folderValue(&s));
+    // Not made by the form alone.
+    try testing.expectError(error.FileNotFound, t.dir.statFile(testing.io, "home/ZuiStudioProjects", .{}));
+    // The dialog's starting folder; a folder picked there the parent.
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&wb, "{s}/ZuiStudioProjects", .{home}), s.app.chooserOptions().current_folder);
+    try s.app.tookParent("/srv/work");
+    try testing.expectEqualStrings("/srv/work/My-Notes-Two", s.app.new_form.values.folder.items);
+    try testing.expectEqualStrings("/srv/work", s.app.chooserOptions().current_folder);
+    try s.app.tookParent(try std.fmt.bufPrint(&wb, "{s}/ZuiStudioProjects", .{home}));
+    // Created: the root made, 0700, the project in it.
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Create" }));
+    try s.run();
+    const st = try t.dir.statFile(testing.io, "home/ZuiStudioProjects", .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o700), st.permissions.toMode() & 0o777);
+    _ = try t.dir.statFile(testing.io, "home/ZuiStudioProjects/My-Notes-Two/zui.zon", .{});
+    // Edited by hand: the name no longer moves it; a name with nothing a
+    // path holds gives none.
+    try openNewProject(&s);
+    try typeInto(&s, "Name", "///");
+    try testing.expectEqualStrings("", try folderValue(&s));
+    try typeInto(&s, "Folder", "/tmp/mine");
+    try typeInto(&s, "Name", "Other");
+    try testing.expectEqualStrings("/tmp/mine", try folderValue(&s));
+}
+
+test "New Project's folder with no home and no root set starts empty, as before" {
+    var s: Studio = .init();
+    defer s.deinit();
+    s.ui.reduced_motion = true;
+    try openNewProject(&s);
+    try typeInto(&s, "Name", "My Notes");
+    try testing.expectEqualStrings("", try folderValue(&s));
+    try testing.expectEqualStrings("", s.app.chooserOptions().current_folder);
+}

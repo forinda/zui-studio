@@ -169,7 +169,10 @@ first frame headless; `testdata/bad_screen` must fail with the screen file named
 ### New Project
 
 File › New Project… (Ctrl+Shift+N) asks a name, an app id (`org.example.` and the name's letters and digits,
-following the name until edited) and the project's folder (typed, or the folder chooser portal's), checked by
+following the name until edited) and the project's folder: `<root>/<folder name>` by default, following the name
+until edited too (the root the settings' `projects.root`, else `$HOME/ZuiStudioProjects`; no `$HOME`: empty; the
+folder name the name's letters, digits and other scripts, the rest one `-`), typed, or picked in the folder chooser
+portal (opened in the root; the folder picked is the parent), the root made 0700 on Create. It's checked by
 `zui.Form` rules (the id by zui's app id rule, said in words). `src/project/starter.zig` writes the starter: `zui.zon`,
 a short `build.zig` calling `zui_project.add`, `build.zig.zon` (zui at the studio's own version, read from the
 studio's `build.zig.zon`; a package name and fingerprint made from the name), `build/zui_project.zig`, `src/main.zig`
