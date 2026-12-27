@@ -207,6 +207,25 @@ test "the project open, opened again, keeps what the studio shows now" {
     try testing.expectEqual([2]f32{ 7, 8 }, s.app.pan);
 }
 
+test "the project opened again after .zui-studio became a link writes nothing through it" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try Project.testProject(&t, &buf);
+    try t.dir.createDirPath(testing.io, "elsewhere");
+    var s: Studio = .init();
+    defer s.deinit();
+    defer s.app.closeProject();
+    try s.app.openProject(gpa, testing.io, path, null);
+    s.app.zoom = 2;
+    try t.dir.symLink(testing.io, "elsewhere", Project.state_dir, .{ .is_directory = true });
+    try s.app.openProject(gpa, testing.io, path, null);
+    var d = try t.dir.openDir(testing.io, "elsewhere", .{ .iterate = true });
+    defer d.close(testing.io);
+    var it = d.iterate();
+    try testing.expectEqual(null, try it.next(testing.io));
+}
+
 test "a project's state with values out of range opens at the defaults' bounds" {
     var t = testing.tmpDir(.{});
     defer t.cleanup();

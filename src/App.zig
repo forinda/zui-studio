@@ -222,7 +222,7 @@ pub fn openProject(app: *App, gpa: std.mem.Allocator, io: std.Io, path: []const 
     // The one open saved first, so opening it again reads what's shown now.
     if (app.project) |*cur| {
         app.keep(cur) catch |e| log.warn("the studio's state for the project not kept: {t}", .{e});
-        if (!cur.state.read_only) cur.state.save() catch |e| log.warn("the studio's state for the project not saved: {t}", .{e});
+        cur.save() catch |e| log.warn("the studio's state for the project not saved: {t}", .{e});
     }
     var p = try Project.open(gpa, io, path, problem);
     errdefer p.close();

@@ -94,20 +94,32 @@ fn stateDirSafe(io: std.Io, dir: std.Io.Dir) bool {
     return file.kind != .sym_link;
 }
 
+/// Saves the studio's state for the project now, unless `.zui-studio`
+/// or its state file became a link or a file since it opened (then
+/// read-only from here on, nothing written). Every save goes through it.
+pub fn save(p: *Project) !void {
+    p.recheck();
+    if (!p.state.read_only) try p.state.save();
+}
+
+/// `stateDirSafe` again, before anything is written: unsafe, read-only.
+fn recheck(p: *Project) void {
+    if (p.state.read_only) return;
+    const safe = if (std.Io.Dir.cwd().openDir(p.io, p.path, .{})) |d| blk: {
+        var dd = d;
+        defer dd.close(p.io);
+        break :blk stateDirSafe(p.io, dd);
+    } else |_| false;
+    if (!safe) {
+        log.info("{s} changed to a link or a file: the studio's state isn't saved", .{state_dir});
+        p.state.read_only = true;
+    }
+}
+
 /// Closes the project, its state saved first when it changed (a failure
 /// logged: the state is the studio's, the project loses nothing).
 pub fn close(p: *Project) void {
-    if (!p.state.read_only) {
-        const safe = if (std.Io.Dir.cwd().openDir(p.io, p.path, .{})) |d| blk: {
-            var dd = d;
-            defer dd.close(p.io);
-            break :blk stateDirSafe(p.io, dd);
-        } else |_| false;
-        if (!safe) {
-            log.info("{s} changed to a link or a file: the studio's state isn't saved", .{state_dir});
-            p.state.read_only = true;
-        }
-    }
+    p.recheck();
     p.state.deinit();
     p.manifest.deinit();
     p.gpa.free(p.path);
