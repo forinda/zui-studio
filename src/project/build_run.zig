@@ -112,6 +112,11 @@ pub const Job = struct {
         for (exits) |e| if (e.process == proc) {
             // Bounded too: what's still in the pipes past it is left out.
             _ = j.read(gpa, s, proc, out);
+            // What it left in its group ends with it (its id still the
+            // group's while any member lives: never another's).
+            if (j.pid) |pid| if (pid > 1) {
+                _ = linux.kill(-pid, linux.SIG.KILL);
+            };
             s.kill(proc);
             j.proc = null;
             j.status = e.status;
@@ -405,4 +410,26 @@ test "without setsid nothing runs: Stop couldn't end what it started, so it says
     try testing.expectEqual(Sources.Status{ .exited = 127 }, j.status.?);
     try testing.expect(std.mem.indexOf(u8, out.items, "setsid") != null);
     try testing.expectError(error.FileNotFound, t.dir.statFile(testing.io, "ran", .{}));
+}
+
+test "what a job left running in its group when it exited is ended with it" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try toolchain.fakeZig(&t, "zig", "sleep 30 & echo \"child $!\"; exit 0");
+    var whole: [std.fs.max_path_bytes]u8 = undefined;
+    const zig = whole[0..try t.dir.realPathFile(testing.io, "zig", &whole)];
+    var b: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&b, ".zig-cache/tmp/{s}", .{t.sub_path});
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var j = try Job.start(&s, testing.io, .run, zig, dir);
+    try settle(&j, &s, &out);
+    const at = std.mem.indexOf(u8, out.items, "child ").?;
+    const child = try std.fmt.parseInt(i32, std.mem.trim(u8, out.items[at + 6 ..], "\n "), 10);
+    for (0..200) |_| {
+        if (linux.errno(linux.kill(child, @fromBackingInt(@intCast(0)))) == .SRCH) break;
+        std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+    } else return error.ChildLeft;
 }
