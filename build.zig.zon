@@ -1,0 +1,20 @@
+// zui Studio's package: its one dependency, zui.
+.{
+    .name = .zui_studio,
+    .version = "0.0.0",
+    .fingerprint = 0x59057f668e1b42f6, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .z_ui = .{
+            .url = "git+https://github.com/forinda/z-ui?ref=v0.15.0#ce7169ee903abb8114d1eeb56b6f1c875f08e459",
+            .hash = "z_ui-0.15.0-Jcy4k83OrwUWt7rc6OfIEJzSNYeiepGukzUWvejmurNw",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "LICENSE",
+        "README.md",
+    },
+}

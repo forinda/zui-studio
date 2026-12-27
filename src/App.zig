@@ -1,0 +1,197 @@
+//! zui Studio's window: a menu bar, a toolbar of tools, the panels in a
+//! dock layout (Layers and Assets as tabs on the left, the canvas in the
+//! middle, Properties on the right; their tabs dragged to rearrange
+//! them, as in Figma or an IDE), a status bar. Built each frame from the
+//! app's state with `zui.builder`; the panels are `custom` nodes on
+//! zui's widget functions.
+
+const std = @import("std");
+const zui = @import("zui");
+const Document = @import("Document.zig");
+const canvas = @import("canvas.zig");
+
+const App = @This();
+const Ui = zui.builder.Ui(App);
+const w = zui.widgets;
+const Rect = zui.DrawList.Rect;
+
+/// What a press on the canvas does.
+pub const Tool = enum { move, frame, rectangle, ellipse, text, hand };
+
+doc: Document = .sample(),
+tool: Tool = .move,
+/// Canvas zoom: 1 is 100 %.
+zoom: f32 = 1,
+/// Where the document's origin is in the canvas, logical pixels at 1x.
+pan: [2]f32 = .{ 48, 48 },
+/// The panels' arrangement, rearranged by dragging their tabs.
+layout: w.DockLayout = initial_layout,
+about_open: bool = false,
+/// A press on the canvas being dragged (`canvas.zig`).
+drag: canvas.Drag = .{},
+
+/// The panels, by index in the dock layout.
+pub const panels = [_]w.DockPanel{
+    .{ .id = "layers", .title = "Layers", .closable = false },
+    .{ .id = "assets", .title = "Assets", .closable = false },
+    .{ .id = "canvas", .title = "Canvas", .closable = false },
+    .{ .id = "properties", .title = "Properties", .closable = false },
+};
+
+const initial_layout = w.DockLayout.parse("(row 1 (stack 0 layers assets) 4 (stack 0 canvas) 1 (stack 0 properties))", &panels) catch unreachable;
+
+pub const Msg = union(enum) { action: []const u8 };
+
+/// The actions the menus, the toolbar and the shortcuts fire.
+fn actions(app: *const App, f: *zui.Ui.Frame) ![]zui.Action {
+    return f.arena.dupe(zui.Action, &.{
+        .{ .name = "new", .label = "New", .shortcut = .ctrl(.n) },
+        // ponytail: Open, Save, Undo and Redo are placeholders, disabled
+        // until saving as zui screens and zui.History land.
+        .{ .name = "open", .label = "Open…", .shortcut = .ctrl(.o), .enabled = false },
+        .{ .name = "save", .label = "Save", .shortcut = .ctrl(.s), .enabled = false },
+        .{ .name = "undo", .label = "Undo", .shortcut = .ctrl(.z), .enabled = false },
+        .{ .name = "redo", .label = "Redo", .shortcut = .{ .key = .z, .mods = .{ .ctrl = true, .shift = true } }, .enabled = false },
+        .{ .name = "zoom_in", .label = "Zoom In", .shortcut = .ctrl(.equal), .enabled = app.zoom < max_zoom },
+        .{ .name = "zoom_out", .label = "Zoom Out", .shortcut = .ctrl(.minus), .enabled = app.zoom > min_zoom },
+        .{ .name = "zoom_fit", .label = "Zoom to Fit", .shortcut = .ctrl(.@"0") },
+        .{ .name = "about", .label = "About zui Studio" },
+        .{ .name = "tool_move", .label = "Move", .shortcut = .{ .key = .v }, .checked = app.tool == .move },
+        .{ .name = "tool_frame", .label = "Frame", .shortcut = .{ .key = .f }, .checked = app.tool == .frame },
+        .{ .name = "tool_rectangle", .label = "Rectangle", .shortcut = .{ .key = .r }, .checked = app.tool == .rectangle },
+        .{ .name = "tool_ellipse", .label = "Ellipse", .shortcut = .{ .key = .o }, .checked = app.tool == .ellipse },
+        .{ .name = "tool_text", .label = "Text", .shortcut = .{ .key = .t }, .checked = app.tool == .text },
+        .{ .name = "tool_hand", .label = "Hand", .shortcut = .{ .key = .h }, .checked = app.tool == .hand },
+    });
+}
+
+pub const min_zoom = 0.1;
+pub const max_zoom = 8;
+
+pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) void {
+    _ = f;
+    const name = msg.action;
+    const eql = std.mem.eql;
+    if (eql(u8, name, "new")) app.doc = .{};
+    if (eql(u8, name, "zoom_in")) app.zoom = @min(max_zoom, app.zoom * 1.25);
+    if (eql(u8, name, "zoom_out")) app.zoom = @max(min_zoom, app.zoom / 1.25);
+    if (eql(u8, name, "zoom_fit")) {
+        app.zoom = 1;
+        app.pan = .{ 48, 48 };
+    }
+    if (eql(u8, name, "about")) app.about_open = true;
+    if (std.mem.startsWith(u8, name, "tool_")) {
+        if (std.meta.stringToEnum(Tool, name["tool_".len..])) |t| app.tool = t;
+    }
+}
+
+/// Draws a frame of the window.
+pub fn build(app: *App, f: *zui.Ui.Frame) !void {
+    f.title = "zui Studio";
+    try zui.builder.render(f, app, screen);
+}
+
+fn screen(app: *const App, ui: *Ui) void {
+    const f = ui.f;
+    const acts = actions(app, f) catch return;
+    ui.actions(acts);
+    const row_h: zui.layout.Size = .fixed(w.controlHeight(f) / f.scale);
+    var tools: [6]w.ToolbarItem = undefined;
+    for (acts[9..15], &tools) |*a, *t| t.* = .{ .action = a };
+    _ = ui.root().mount(.{
+        ui.menuBar(&.{
+            .{ .label = "File", .items = &.{ .{ .action = &acts[0] }, .{ .action = &acts[1] }, .{ .action = &acts[2] } } },
+            .{ .label = "Edit", .items = &.{ .{ .action = &acts[3] }, .{ .action = &acts[4] } } },
+            .{ .label = "View", .items = &.{ .{ .action = &acts[5] }, .{ .action = &acts[6] }, .{ .action = &acts[7] } } },
+            .{ .label = "Help", .items = &.{.{ .action = &acts[8] }} },
+        }).set(.label, "Menu").set(.width, .grow).set(.height, row_h),
+        ui.toolbar(&tools).set(.label, "Tools").set(.width, .grow).set(.height, row_h),
+        ui.dockLayout(.layout, &panels, panel).set(.width, .grow).set(.height, .grow),
+        ui.custom(@constCast(app), status).set(.width, .grow).set(.height, .fixed(@round(f.theme.text_sizes.caption * 2))),
+        ui.aboutDialog(.{
+            .name = "zui Studio",
+            .version = "0.0.0",
+            .developer = "Felix Orinda",
+            .copyright = "© 2026 Felix Orinda",
+            .license = "MIT",
+            .release_notes = "The first frame: docked panels, a canvas, layers and properties.",
+        }, .about_open),
+    });
+}
+
+/// Panel `i` of `panels`.
+fn panel(app: *const App, ui: *Ui, i: usize) Ui.Node {
+    const a = @constCast(app);
+    return switch (i) {
+        0 => ui.custom(a, layersPanel).set(.height, .grow).node(),
+        2 => ui.custom(a, canvas.draw).set(.height, .grow).node(),
+        3 => ui.custom(a, propertiesPanel).set(.height, .grow).node(),
+        else => ui.label("No assets yet.").set(.role, .caption).node(),
+    };
+}
+
+/// The document's nodes as a tree, the selection the canvas's.
+fn layersPanel(app: *App, f: *zui.Ui.Frame, rect: Rect) !void {
+    var buf: [Document.max_nodes]u16 = undefined;
+    const rows = app.doc.layers(&buf);
+    var sel: usize = 0;
+    if (app.doc.selected) |s| for (rows, 0..) |r, k| if (r == s) {
+        sel = k;
+    };
+    var l = try w.beginList(f, @src(), rect, rows.len, &sel, .{ .label = "Layers", .tree = true, .none_selected = app.doc.selected == null });
+    while (try l.next()) |row| {
+        const k = rows[row.index];
+        const content = try row.disclosure(app.doc.depth(k), .leaf);
+        try w.label(f, content, app.doc.nodes[k].name(), .{});
+    }
+    const res = try l.end();
+    if (res.changed or res.pressed != null) app.doc.select(rows[sel]);
+}
+
+/// The selection's place, size and fill.
+fn propertiesPanel(app: *App, f: *zui.Ui.Frame, rect: Rect) !void {
+    const s = f.scale;
+    const pad = @round(f.theme.spacing.md * s);
+    const h = w.controlHeight(f);
+    const gap = @round(f.theme.spacing.sm * s);
+    const label_w = @round(24 * s);
+    const sel = app.doc.selected orelse {
+        try w.label(f, .{ .x = rect.x + pad, .y = rect.y + pad, .w = rect.w - 2 * pad, .h = h }, "Nothing selected", .{ .role = .caption });
+        return;
+    };
+    const node = &app.doc.nodes[sel];
+    var y = rect.y + pad;
+    try w.label(f, .{ .x = rect.x + pad, .y = y, .w = rect.w - 2 * pad, .h = h }, node.name(), .{ .role = .heading });
+    y += h + gap;
+    const fields = [_]struct { name: []const u8, v: *f32, min: f64 }{
+        .{ .name = "X", .v = &node.rect.x, .min = -1e5 },
+        .{ .name = "Y", .v = &node.rect.y, .min = -1e5 },
+        .{ .name = "W", .v = &node.rect.w, .min = 1 },
+        .{ .name = "H", .v = &node.rect.h, .min = 1 },
+    };
+    for (fields, 0..) |fd, k| {
+        try w.label(f, .{ .x = rect.x + pad, .y = y, .w = label_w, .h = h }, fd.name, .{});
+        var v: f64 = fd.v.*;
+        const field: Rect = .{ .x = rect.x + pad + label_w + gap, .y = y, .w = @max(0, rect.w - 2 * pad - label_w - gap), .h = h };
+        if (try w.numberField(f, @src(), field, &v, .{ .key = k, .label = fd.name, .min = fd.min, .max = 1e5 })) {
+            const new: f32 = @floatCast(v);
+            // X and Y move what's inside a frame with it.
+            switch (k) {
+                0 => app.doc.move(sel, new - fd.v.*, 0),
+                1 => app.doc.move(sel, 0, new - fd.v.*),
+                else => fd.v.* = new,
+            }
+        }
+        y += h + gap;
+    }
+    try w.label(f, .{ .x = rect.x + pad, .y = y, .w = rect.w - 2 * pad, .h = h }, "Fill", .{});
+    y += h + gap;
+    _ = try w.colorButton(f, @src(), .{ .x = rect.x + pad, .y = y, .w = @max(0, rect.w - 2 * pad), .h = h }, &node.fill, .{ .label = "Fill" });
+}
+
+/// The status bar: the zoom and what's selected.
+fn status(app: *App, f: *zui.Ui.Frame, r: Rect) !void {
+    const zoom = try std.fmt.allocPrint(f.arena, "{d:.0}%", .{app.zoom * 100});
+    const sel = if (app.doc.selected) |s| app.doc.nodes[s].name() else "Nothing selected";
+    try w.statusBar(f, r, &.{sel}, &.{zoom});
+}

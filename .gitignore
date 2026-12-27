@@ -1,0 +1,7 @@
+.zig-cache/
+zig-out/
+zig-pkg/
+.scratch/
+docs/superpowers/
+testdata/*.actual.png
+testdata/*.diff.png
