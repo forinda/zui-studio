@@ -419,7 +419,10 @@ fn removePackage(app: *App, f: *zui.Ui.Frame, name: []const u8) !void {
     const io = f.io orelse return;
     if (app.building()) return;
     app.pkg_status.clearRetainingCapacity();
-    p.removePackage(name) catch |e| return app.pkg_status.print(app.gpa, "{s} couldn't be removed ({t}).", .{ name, e });
+    p.removePackage(name) catch |e| {
+        if (e == error.Unreadable) return app.pkg_status.print(app.gpa, "{s} couldn't be removed: {s}", .{ name, packages.unreadable_words });
+        return app.pkg_status.print(app.gpa, "{s} couldn't be removed ({t}).", .{ name, e });
+    };
     var dir = std.Io.Dir.cwd().openDir(io, p.path, .{}) catch return;
     defer dir.close(io);
     var problem: Manifest.Problem = .{};

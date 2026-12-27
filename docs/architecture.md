@@ -272,6 +272,9 @@ is said. Both files are edited as text, not written again from what was read, so
 removing a package takes its entry (or the `.packages` line with its last entry) out of `zui.zon` and its
 dependency's lines out of `build.zig.zon`, leaving both as they were before it was added.
 
+Both files are untrusted: before Zig's parser sees one, its tokens are checked to be ZON's and its nesting bounded
+(the manifest's check); one that isn't refuses an add or a remove, said in words, and is never changed.
+
 Limits: the module is named as the package (another name is an edit of `zui.zon`); a URL is passed to Zig as
 typed, so a `file://` URL or a local path works too; what Zig put under the project's `zig-pkg/` for a refused
 fetch stays there.

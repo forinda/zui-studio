@@ -521,7 +521,7 @@ pub fn validAppId(id: []const u8) bool {
 // ponytail: zui's screen files have the same check (`builder/screen.zig`'s
 // `shallow`), not public; this one is the manifest's own until zui
 // exports it (z-ui gap).
-fn shallow(src: [:0]const u8, at: *usize) error{ TooDeep, Malformed }!void {
+pub fn shallow(src: [:0]const u8, at: *usize) error{ TooDeep, Malformed }!void {
     var tokens: std.zig.Tokenizer = .init(src);
     var depth: usize = 0;
     var after_period = false;

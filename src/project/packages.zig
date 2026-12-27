@@ -20,8 +20,19 @@ pub fn refusal(m: *const Manifest, zon: []const u8, name: []const u8) ?[]const u
     for (Manifest.reserved_modules) |r| if (std.mem.eql(u8, name, r)) return "That name is the studio's own: name the package otherwise.";
     if (std.mem.eql(u8, name, "z_ui")) return "That name is zui's own: name the package otherwise.";
     for (m.packages) |p| if (std.mem.eql(u8, p.dep, name) or std.mem.eql(u8, p.module, name)) return "The project has a package of that name already.";
+    if (!readable(zon)) return unreadable_words;
     if (dependencySpan(zon, name) != null) return "build.zig.zon has a dependency of that name already.";
     return null;
+}
+
+/// What's said of a file the studio won't parse.
+pub const unreadable_words = "build.zig.zon nests deeper than the studio reads, or holds what ZON doesn't, so it wasn't changed.";
+
+/// Whether `text` is ZON the studio parses (its tokens and nesting
+/// checked first).
+pub fn readable(text: []const u8) bool {
+    var p: Parsed = .{};
+    return p.init(text);
 }
 
 /// Why `url` can't be fetched, in words; null when it can be tried.
@@ -39,33 +50,14 @@ pub fn urlRefusal(url: []const u8) ?[]const u8 {
 /// taking them out leaves the file as it was before `zig fetch --save`
 /// put it in; null when there's none or `zon` doesn't read.
 fn dependencySpan(zon: []const u8, name: []const u8) ?[2]usize {
-    var buf: [64 * 1024]u8 = undefined;
-    var fba: std.heap.FixedBufferAllocator = .init(&buf);
-    // ponytail: a build.zig.zon past what 64 KiB of syntax tree holds
-    // isn't read (a project's is a few hundred bytes).
-    const z = fba.allocator().allocSentinel(u8, zon.len, 0) catch return null;
-    @memcpy(z, zon);
-    var tree = Ast.parse(fba.allocator(), z, .{ .recover = false, .mode = .zon }) catch return null;
-    if (tree.errors.len > 0) return null;
-    var sbuf: [2]Ast.Node.Index = undefined;
-    const root = tree.rootDecls()[0];
-    const top = tree.fullStructInit(&sbuf, root) orelse return null;
-    for (top.ast.fields) |f| {
-        if (tree.firstToken(f) < 2 or !std.mem.eql(u8, fieldName(&tree, f), "dependencies")) continue;
-        var dbuf: [2]Ast.Node.Index = undefined;
-        const deps = tree.fullStructInit(&dbuf, f) orelse return null;
-        for (deps.ast.fields) |d| {
-            if (tree.firstToken(d) < 3 or !std.mem.eql(u8, fieldName(&tree, d), name)) continue;
-            const first = tree.firstToken(d) - 3; // the '.' before the name
-            const last = tree.lastToken(d);
-            var start = tree.tokenStart(first);
-            while (start > 0 and (zon[start - 1] == ' ' or zon[start - 1] == '\t')) start -= 1;
-            var end: usize = tree.tokenStart(last) + tree.tokenSlice(last).len;
-            if (end < zon.len and zon[end] == ',') end += 1;
-            while (end < zon.len and (zon[end] == ' ' or zon[end] == '\t')) end += 1;
-            if (end < zon.len and zon[end] == '\n') end += 1;
-            return .{ start, end };
-        }
+    var p: Parsed = .{};
+    if (!p.init(zon)) return null;
+    const f = p.field("dependencies") orelse return null;
+    var dbuf: [2]Ast.Node.Index = undefined;
+    const deps = p.tree.fullStructInit(&dbuf, f) orelse return null;
+    for (deps.ast.fields) |d| {
+        if (p.tree.firstToken(d) < 3 or !std.mem.eql(u8, fieldName(&p.tree, d), name)) continue;
+        return p.lineOf(zon, d);
     }
     return null;
 }
@@ -115,6 +107,10 @@ const Parsed = struct {
         var fba: std.heap.FixedBufferAllocator = .init(&p.buf);
         const z = fba.allocator().allocSentinel(u8, text.len, 0) catch return false;
         @memcpy(z, text);
+        // Untrusted: only ZON's tokens, nesting bounded, before Zig's
+        // parser (which recurses on nesting) sees it.
+        var at: usize = 0;
+        Manifest.shallow(z, &at) catch return false;
         p.tree = Ast.parse(fba.allocator(), z, .{ .recover = false, .mode = .zon }) catch return false;
         return p.tree.errors.len == 0;
     }
@@ -324,4 +320,45 @@ test "a package named in zui.zon as text, the person's formatting kept; taken ou
         if (withPackage(testing.allocator, two[0..i], "x")) |o| testing.allocator.free(o) else |_| {}
         if (try withoutPackage(testing.allocator, two[0..i], "greet")) |o| testing.allocator.free(o);
     }
+}
+
+test "a build.zig.zon nested past the bound, or with tokens ZON doesn't use, isn't parsed: refused" {
+    const deep =
+        \\.{
+        \\    .name = .testapp,
+        \\    .x = .{ .a = .{ .b = .{ .c = .{ .d = .{ .e = .{ .f = .{ .g = .{} } } } } } } },
+        \\    .dependencies = .{
+        \\        .hello = .{ .url = "u", .hash = "h" },
+        \\    },
+        \\}
+        \\
+    ;
+    try testing.expect(hashOf(deep, "hello") == null);
+    try testing.expect(try withoutDependency(testing.allocator, deep, "hello") == null);
+    try testing.expectError(error.Invalid, withPackage(testing.allocator, deep, "greet"));
+    try testing.expect(try withoutPackage(testing.allocator, deep, "hello") == null);
+    const hostile =
+        \\.{
+        \\    .name = .testapp,
+        \\    .x = 1 + 2,
+        \\    .dependencies = .{
+        \\        .hello = .{ .url = "u", .hash = "h" },
+        \\    },
+        \\}
+        \\
+    ;
+    try testing.expect(hashOf(hostile, "hello") == null);
+    try testing.expect(try withoutDependency(testing.allocator, hostile, "hello") == null);
+    // A runaway nesting: refused before Zig's parser recurses on it.
+    const runaway = try testing.allocator.alloc(u8, 200_000);
+    defer testing.allocator.free(runaway);
+    for (runaway[0..100_000]) |*c| c.* = '(';
+    for (runaway[100_000..]) |*c| c.* = ')';
+    try testing.expect(hashOf(runaway, "hello") == null);
+}
+
+test "a build.zig.zon the studio won't parse refuses a new package, said" {
+    var m = try Manifest.load(testing.allocator, ".{ .format = 1, .id = \"org.a.b\", .name = \"N\", .windows = .{ .main = .{ .screen = \"s.zon\" } } }", null);
+    defer m.deinit();
+    try testing.expectEqualStrings(unreadable_words, refusal(&m, ".{ .x = 1 + 2 }", "sqlite").?);
 }

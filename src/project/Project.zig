@@ -194,6 +194,7 @@ pub fn removePackage(p: *Project, name: []const u8) !void {
         else => return e,
     };
     defer if (zon) |z| p.gpa.free(z);
+    if (zon) |z| if (!packages.readable(z)) return error.Unreadable;
     const without = if (zon) |z| try packages.withoutDependency(p.gpa, z, name) else null;
     defer if (without) |w| p.gpa.free(w);
     if (try packages.withoutPackage(p.gpa, text, name)) |new| {
