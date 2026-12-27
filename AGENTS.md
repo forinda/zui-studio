@@ -14,8 +14,8 @@ its docs are at https://zui.forinda.org/. Status: pre-alpha.
 Zig 0.17 only.
 
 ```sh
-zig build test                    # all tests; ZUI_UPDATE_GOLDENS=1 writes goldens
-zig fmt --check src build.zig     # format check (CI)
+zig build test                    # all tests (-Dtest-filter=<text>); ZUI_UPDATE_GOLDENS=1 writes goldens
+zig fmt --check src tools build.zig  # format check (CI)
 zig build                         # the app, zui's notices beside it
 ```
 
@@ -32,6 +32,9 @@ Run both checks before calling work done. Tests never open a window: they drive
 | `src/canvas.zig` | the canvas: drawing the document at zoom and pan, selection, Move drags, shape tools draw, Hand pans |
 | `src/Document.zig` | the document model, plain data, no UI: nodes (kind, name, rect, fill, parent), add, select, hit test, move, layer order |
 | `src/project/Manifest.zig` | a project's manifest, `zui.zon`, plain data, no UI: `load` (untrusted: bounded, ZON's tokens only, unknown fields, ids, paths leaving the project, names twice refused with line and column, zui's `builder.Problem`), `write` (defaults left out, the same bytes again), older formats upgraded a step at a time (`readFile`), a newer one `TooNew` |
+| `src/project/build_file.zig` | the generated `build/zui_project.zig` (docs/architecture.md, "The generated build file"): `scan` (the screens folder's `.zon` files and windows' screens, sorted; the assets, icons and styles there), `generate` (the same bytes for the same manifest and folders; screens named alike `NameClash`), `regenerate` (written only when it differs; nothing else of the project) |
+| `src/project/project.zig`, `tools/project.zig` | the project code for the command line: `zig build project -- regenerate <dir>` |
+| `testdata/project/`, `testdata/bad_screen/` | projects `zig build test` builds as a person would, offline (`--system` the studio's `zig-pkg`): one with a screen, an asset, an icon and a package whose tests pass, one whose screen doesn't fit its `App` (the error must name the file) |
 | `src/tests.zig` | headless tests: panels, selection, Properties, drags, tools, accessibility audit, golden |
 | `testdata/` | goldens (`studio.png`) |
 | `docs/architecture.md` | the architecture of a zui Studio project: the layout on disk, the `zui.zon` manifest, the generated `build/zui_project.zig` and `project` module, packages through `zig fetch`, Build and Run, build-time and (later) editor plugins |

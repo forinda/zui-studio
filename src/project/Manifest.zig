@@ -424,7 +424,7 @@ pub fn insideProject(p: []const u8) bool {
 }
 
 /// Whether `s` is a Zig identifier, not a keyword or primitive.
-fn identifier(s: []const u8) bool {
+pub fn identifier(s: []const u8) bool {
     return s.len <= max_name and std.zig.isValidId(s);
 }
 
@@ -432,7 +432,7 @@ fn identifier(s: []const u8) bool {
 // ponytail: zui's rule reached through `zui.paths.dirs`, which checks the
 // id before anything else (an empty environment: no home, nothing
 // allocated); a public `app_id.valid` in zui replaces it (z-ui gap).
-fn validAppId(id: []const u8) bool {
+pub fn validAppId(id: []const u8) bool {
     var env: std.process.Environ.Map = .init(std.heap.page_allocator);
     defer env.deinit();
     var d = zui.paths.dirs(std.heap.page_allocator, &env, id) catch |e| return e != error.InvalidAppId;

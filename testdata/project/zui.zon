@@ -1,0 +1,9 @@
+.{
+    .format = 1,
+    .id = "org.example.testapp",
+    .name = "Test App",
+    .windows = .{
+        .main = .{ .title = "Test App", .screen = "screens/main.zon", .size = .{ 640, 480 }, .min_size = .{ 320, 240 } },
+    },
+    .packages = .{.{ .dep = "greet", .module = "greet" }},
+}

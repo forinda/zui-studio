@@ -133,7 +133,35 @@ and those at their defaults are left out, so a file written and read again write
   typo-proof.
 
 The starter `build.zig` is ten-odd lines calling `add`; a person may add anything around it. The studio rewrites
-only `build/zui_project.zig`, and only when the manifest changes.
+only `build/zui_project.zig`, and only when the manifest or the folders it names change
+(`src/project/build_file.zig`'s `regenerate`: the same bytes for the same manifest and folders, screens sorted by
+path; written only when they differ).
+
+In the file: `pub const Options = struct { target, optimize }` and `pub fn add(b, exe, opts)`, called as
+`zui_project.add(b, exe, .{ .target = target, .optimize = optimize })`. It adds `zui` and each package's module to
+`exe`'s root module (`b.dependency(dep, .{ .target, .optimize })`: a package takes the app's target), and makes the
+`project` module from its own source (a string in the file, written by `addWriteFiles` with a copy of the styles
+file), each screen an anonymous import by its path (so an error in one names `screens/main.zon:3:51`), the assets
+(`assetSet`) and icons (`iconSet`, a folder of SVGs) as `assets` and `icons`; a folder that isn't there an empty
+module, no styles file `styles = null`.
+
+The `project` module:
+
+| Declaration | What |
+|---|---|
+| `app_id`, `name`, `single_instance`, `url_schemes` | the manifest's |
+| `assets`, `icons` | the `assetSet` and `iconSet` modules (`App.icons = @import("project").icons` for screens' `.icon`s) |
+| `styles` | the styles file's bytes, or null |
+| `Window`, `windows` | name, title (the app's name when none), size, least size and screen name of each window, the main one first |
+| `Screens(App)` | a struct of `zui.builder.Screen(App)`s, one a screen file (named by its path less the screens folder and `.zon`, other characters `_`: `screens/sign-in.zon` is `sign_in`), checked against `App` when used |
+| `build(App)` | a frame function: the main window's title and screen, `App.slots` filling its slots when it has them |
+| `setUp(ui, &styles)` | the app id, the assets registered, the styles loaded into `ui.styles` |
+| `run(App, init, &app)` | opens the main window at its size and least size and runs the app: the whole of a starter's `main` |
+
+`testdata/project` (a screen, an asset, an icon, a package of its own) is built by the studio's `zig build test` as
+a person would build it, offline (`zig build install test --system <the studio's zig-pkg>`), its own test drawing the
+first frame headless; `testdata/bad_screen` must fail with the screen file named. `zig build project -- regenerate
+<dir>` writes a project's file (the testdata's are committed, and a test checks they are what the studio writes).
 
 ### Packages
 
@@ -163,7 +191,6 @@ starter `.gitignore`); recent projects and global settings in the studio's own c
 
 ## Open details (decided when built)
 
-- The exact generated `project` module's API (names of its declarations), within "typed, checked at compile time".
 - How the starter `App.zig` looks (a message union and an `update`, as zui's builder examples).
 - The Build panel's look; error-line parsing beyond `file:line:col: error:`.
 - Whether Add Package can also take a local path (`.path` dependencies).

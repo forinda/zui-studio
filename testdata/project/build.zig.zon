@@ -1,0 +1,17 @@
+// A zui Studio project for the studio's tests: zui at the studio's own
+// version (built offline from the studio's package folder, `--system`)
+// and a package of its own, `pkg/greet`.
+.{
+    .name = .testapp,
+    .version = "0.0.0",
+    .fingerprint = 0xb172b1a65a17e0d1, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .z_ui = .{
+            .url = "git+https://github.com/forinda/z-ui?ref=v0.15.0#ce7169ee903abb8114d1eeb56b6f1c875f08e459",
+            .hash = "z_ui-0.15.0-Jcy4k83OrwUWt7rc6OfIEJzSNYeiepGukzUWvejmurNw",
+        },
+        .greet = .{ .path = "pkg/greet" },
+    },
+    .paths = .{""},
+}

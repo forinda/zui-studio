@@ -24,4 +24,5 @@ test {
     _ = @import("Document.zig");
     _ = @import("tests.zig");
     _ = @import("project/Manifest.zig");
+    _ = @import("project/build_file.zig");
 }
