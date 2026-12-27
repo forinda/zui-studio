@@ -101,19 +101,64 @@ pub const Problem = zui.builder.Problem;
 /// `max_depth` `TooDeep`, a token ZON lacks `Malformed`, what ZON's
 /// parser refused (an unknown field, a name twice, a wrong type)
 /// `ParseZon`, a value the manifest doesn't allow `Invalid`, a newer
-/// format `TooNew`; the last three with a `Problem`.
+/// format `TooNew`; each but out of memory with a `Problem` (in place
+/// of the one it held).
 pub const LoadError = error{ TooLarge, TooDeep, Malformed, ParseZon, Invalid, TooNew, OutOfMemory };
 
 /// Reads a manifest's `bytes` (untrusted).
 pub fn load(gpa: Allocator, bytes: []const u8, problem: ?*Problem) LoadError!Manifest {
     var s: Session = undefined;
-    try s.open(gpa, bytes);
+    var at: usize = 0;
+    s.open(gpa, bytes, &at) catch |e| return refuseEarly(gpa, e, bytes, at, problem);
     defer s.close();
     const v = readFile(&.{V1}, &s.cx) catch |e| return s.refuse(e, problem);
     var m: Manifest = .{ .arena = undefined, .id = "", .name = "", .windows = &.{} };
     s.cx.fill(&m, v) catch |e| return s.refuse(e, problem);
+    // What's read is written back: a file that would be past the limit
+    // once written (`write` spells it out) couldn't be read again.
+    var room: [256]u8 = undefined;
+    var count: std.Io.Writer.Discarding = .init(&room);
+    m.write(&count.writer) catch unreachable; // the discarding writer never fails
+    if (count.fullCount() > max_bytes)
+        return s.refuse(s.cx.fail(.root, error.Invalid, "longer than {d} KiB once written: fewer windows or shorter paths", .{max_bytes / 1024}), problem);
     m.arena = s.take();
     return m;
+}
+
+/// `err`, found before the file was parsed (at byte `at`; a file too
+/// large at its start, unread), handed to `problem` with its place.
+fn refuseEarly(gpa: Allocator, err: LoadError, bytes: []const u8, at: usize, problem: ?*Problem) LoadError {
+    const p = problem orelse return err;
+    if (err == error.OutOfMemory) return err;
+    p.deinit();
+    // (Every return here is an error: no `errdefer`.)
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    const one = placed(arena.allocator(), err, bytes, at) catch {
+        arena.deinit();
+        return error.OutOfMemory;
+    };
+    p.* = .{ .arena = arena, .diag = .{ .errors = one } };
+    return err;
+}
+
+fn placed(a: Allocator, err: LoadError, bytes: []const u8, at: usize) error{OutOfMemory}![]std.zon.parse.Diagnostics.Error {
+    const msg = switch (err) {
+        error.TooLarge => try std.fmt.allocPrint(a, "longer than {d} KiB", .{max_bytes / 1024}),
+        error.TooDeep => try std.fmt.allocPrint(a, "braces more than {d} deep", .{max_depth}),
+        else => try std.fmt.allocPrint(a, "not a manifest: only ZON's fields, strings, numbers of at most {d} bytes, true, false and null", .{max_number}),
+    };
+    const one = try a.alloc(std.zon.parse.Diagnostics.Error, 1);
+    const end = if (err == error.TooLarge) 0 else @min(at, bytes.len);
+    const line_start = if (std.mem.lastIndexOfScalar(u8, bytes[0..end], '\n')) |nl| nl + 1 else 0;
+    const line_end = if (err == error.TooLarge) 0 else std.mem.indexOfScalarPos(u8, bytes, end, '\n') orelse bytes.len;
+    one[0] = .{
+        .msg = msg,
+        .loc = .{ .line = std.mem.count(u8, bytes[0..end], "\n"), .column = end - line_start, .line_start = line_start, .line_end = line_end },
+        .token = .none,
+        .node_or_offset = 0,
+        .notes = &.{},
+    };
+    return one;
 }
 
 /// Writes the manifest as `load` reads it back, the same bytes again:
@@ -184,14 +229,14 @@ const Session = struct {
     kept: bool = false,
 
     /// Reads `bytes` into a tree, refusing what's too big, too deep or
-    /// not ZON first. `s` stays where it is until `close`.
-    fn open(s: *Session, gpa: Allocator, bytes: []const u8) LoadError!void {
+    /// not ZON first (where: `at`). `s` stays where it is until `close`.
+    fn open(s: *Session, gpa: Allocator, bytes: []const u8, at: *usize) LoadError!void {
         if (bytes.len > max_bytes) return error.TooLarge;
         s.* = .{ .arena = .init(gpa), .gpa = gpa, .ast = undefined, .zoir = undefined, .cx = undefined };
         errdefer s.arena.deinit();
         const a = s.arena.allocator();
         const source = try a.dupeSentinel(u8, bytes, 0);
-        try shallow(source);
+        try shallow(source, at);
         s.ast = try Ast.parse(gpa, source, .{ .mode = .zon });
         errdefer s.ast.deinit(gpa);
         s.zoir = try std.zig.ZonGen.generate(gpa, s.ast, .{});
@@ -233,16 +278,19 @@ fn readFile(comptime Shapes: []const type, cx: *Cx) LoadError!Shapes[Shapes.len 
     const Head = struct { format: ?Zoir.Node.Index = null };
     const head = try cx.parse(Head, .root, true);
     const node = head.format orelse return cx.fail(.root, error.Invalid, "a manifest names its format: .format = {d}", .{format});
-    const f = switch (node.get(&cx.zoir)) {
+    // A literal past an i32 is a format past any there is (`shallow`
+    // lets no minus through, but its sign is read all the same).
+    const f: i64 = switch (node.get(&cx.zoir)) {
         .int_literal => |i| switch (i) {
             .small => |n| n,
-            .big => -1,
+            .big => |b| if (b.positive) std.math.maxInt(i64) else -1,
         },
         else => -1,
     };
     if (f < 1) return cx.fail(node, error.Invalid, "a format is a number from 1", .{});
     inline for (Shapes, 1..) |S, v| if (f == v) return upgradeFrom(Shapes, v - 1, cx.a, try cx.parse(S, .root, false));
-    return cx.fail(node, error.TooNew, "format {d} is newer than this zui Studio reads ({d}): open it with a newer one", .{ f, Shapes.len });
+    const written_as = cx.ast.tokenSlice(cx.ast.nodeMainToken(node.getAstNode(&cx.zoir)));
+    return cx.fail(node, error.TooNew, "format {s} is newer than this zui Studio reads ({d}): open it with a newer one", .{ written_as, Shapes.len });
 }
 
 fn upgradeFrom(comptime Shapes: []const type, comptime i: usize, a: Allocator, v: Shapes[i]) LoadError!Shapes[Shapes.len - 1] {
@@ -383,6 +431,7 @@ const Cx = struct {
     /// Fails at the field name before `value` (`.@"my window" = ...`).
     fn failName(cx: *Cx, value: Zoir.Node.Index, comptime fmt: []const u8, args: anytype) LoadError {
         const err = cx.fail(value, error.Invalid, fmt, args);
+        if (err == error.OutOfMemory) return err;
         // The value's first token is two past its name (name, `=`).
         const first = cx.ast.firstToken(value.getAstNode(&cx.zoir));
         const e = @constCast(&cx.diag.errors[0]);
@@ -391,12 +440,14 @@ const Cx = struct {
     }
 
     /// `s` as a name or title: 1 to `max_name` bytes of UTF-8 without
-    /// control characters (or empty, when `may_be_empty`).
+    /// control characters, C0, DEL or C1 (or empty, when `may_be_empty`).
     fn text(cx: *Cx, s: []const u8, where: []const Step, may_be_empty: bool) LoadError!void {
         if (s.len == 0 and !may_be_empty) return cx.failAt(where, "expected some text", .{});
         if (s.len > max_name) return cx.failAt(where, "longer than {d} bytes", .{max_name});
         if (!std.unicode.utf8ValidateSlice(s)) return cx.failAt(where, "not UTF-8", .{});
-        for (s) |c| if (c < 0x20 or c == 0x7f) return cx.failAt(where, "a control character in text", .{});
+        var chars: std.unicode.Utf8Iterator = .{ .bytes = s, .i = 0 };
+        while (chars.nextCodepoint()) |c| if (c < 0x20 or (c >= 0x7f and c <= 0x9f))
+            return cx.failAt(where, "a control character in text", .{});
     }
 
     /// `p` as a path inside the project: relative, `/` between parts,
@@ -447,13 +498,14 @@ pub fn validAppId(id: []const u8) bool {
 // ponytail: zui's screen files have the same check (`builder/screen.zig`'s
 // `shallow`), not public; this one is the manifest's own until zui
 // exports it (z-ui gap).
-fn shallow(src: [:0]const u8) error{ TooDeep, Malformed }!void {
+fn shallow(src: [:0]const u8, at: *usize) error{ TooDeep, Malformed }!void {
     var tokens: std.zig.Tokenizer = .init(src);
     var depth: usize = 0;
     var after_period = false;
     while (true) {
         const t = tokens.next();
         const word = src[t.loc.start..t.loc.end];
+        at.* = t.loc.start;
         switch (t.tag) {
             .eof => return,
             .l_brace => {
@@ -697,17 +749,21 @@ const V2 = struct {
     }
 };
 
+/// Where a test's `Session.open` refused, unread.
+var unused_at: usize = 0;
+
 /// Whether `bytes` read as the last of `Shapes` (what's read freed).
 fn readAs(comptime Shapes: []const type, bytes: []const u8) LoadError!void {
     var s: Session = undefined;
-    try s.open(testing.allocator, bytes);
+    var at: usize = 0;
+    try s.open(testing.allocator, bytes, &at);
     defer s.close();
     _ = try readFile(Shapes, &s.cx);
 }
 
 test "an older format is upgraded a step at a time; a newer one is refused" {
     var s: Session = undefined;
-    try s.open(testing.allocator, doc("1", good_id, one_window, ""));
+    try s.open(testing.allocator, doc("1", good_id, one_window, ""), &unused_at);
     defer s.close();
     const v2 = try readFile(&.{ V1, V2 }, &s.cx);
     try testing.expectEqual(2, v2.format);
@@ -715,10 +771,64 @@ test "an older format is upgraded a step at a time; a newer one is refused" {
     try testing.expectEqualStrings("org.example.notes", v2.id);
 
     var t: Session = undefined;
-    try t.open(testing.allocator, ".{ .format = 2, .id = \"org.a.b\", .title = \"T\", .windows = .{} }");
+    try t.open(testing.allocator, ".{ .format = 2, .id = \"org.a.b\", .title = \"T\", .windows = .{} }", &unused_at);
     defer t.close();
     try testing.expectEqualStrings("T", (try readFile(&.{ V1, V2 }, &t.cx)).title);
 
     try testing.expectError(error.TooNew, readAs(&.{ V1, V2 }, ".{ .format = 3 }"));
     try testing.expectError(error.ParseZon, readAs(&.{ V1, V2 }, ".{ .format = 2 }"));
+}
+
+test "what's refused before parsing says where, and replaces an earlier problem" {
+    var p: Problem = .{};
+    defer p.deinit();
+    // An earlier load's problem, then refusals with their own places.
+    try testing.expectError(error.Invalid, load(testing.allocator, doc("1", "\"notes\"", one_window, ""), &p));
+    try expectRefused("[1]", error.Malformed, "[");
+    try expectRefused(".{ .format = 1,\n.name = if }", error.Malformed, "if");
+    try expectRefused("{{{{{{{{{}}}}}}}}}", error.TooDeep, "{{{{{{{{{}");
+    const big = try testing.allocator.alloc(u8, max_bytes + 1);
+    defer testing.allocator.free(big);
+    @memset(big, ' ');
+    try testing.expectError(error.TooLarge, load(testing.allocator, big, &p));
+    try testing.expectEqual(1, p.diag.errors.len);
+    try testing.expectEqual(0, p.diag.errors[0].loc.line);
+    try testing.expectEqual(0, p.diag.errors[0].loc.column);
+}
+
+test "a manifest that would be too big once written is refused" {
+    var src: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer src.deinit();
+    const w = &src.writer;
+    try w.writeAll(".{.format=1,.id=\"org.a.b\",.name=\"N\",.windows=.{");
+    for (0..max_windows) |i| {
+        try w.print(".w{d}=.{{.screen=\"", .{i});
+        for (0..499) |_| try w.writeAll("a/");
+        try w.writeAll("aa\"},");
+    }
+    try w.writeAll("}}");
+    try testing.expect(src.written().len <= max_bytes);
+    try expectRefused(src.written(), error.Invalid, ".{.format");
+}
+
+test "a format past what an integer holds is newer" {
+    try expectRefused(doc("99999999999999999999", good_id, one_window, ""), error.TooNew, "99999999999999999999");
+}
+
+test "C1 control characters aren't text; other non-ASCII is" {
+    try expectRefused(doc("1", good_id, ".{ .main = .{ .screen = \"a.zon\", .title = \"a\\u{85}b\" } }", ""), error.Invalid, "\"a\\u{85}b\"");
+    var m = try load(testing.allocator, doc("1", good_id, ".{ .main = .{ .screen = \"a.zon\", .title = \"Notizbüch ✓\" } }", ""), null);
+    m.deinit();
+}
+
+test "out of memory refusing a window's name is out of memory" {
+    try testing.checkAllAllocationFailures(testing.allocator, loadAndFree, .{doc("1", good_id, ".{ .@\"my window\" = .{ .screen = \"a.zon\" } }", "")});
+    // The arena above may have room for the message: here it has none.
+    var s: Session = undefined;
+    try s.open(testing.allocator, doc("1", good_id, ".{ .@\"my window\" = .{ .screen = \"a.zon\" } }", ""), &unused_at);
+    defer s.close();
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    s.cx.a = failing.allocator();
+    const lit = s.cx.at(&.{.{ .field = "windows" }}).get(&s.cx.zoir).struct_literal;
+    try testing.expectEqual(error.OutOfMemory, s.cx.failName(lit.vals.at(0), "x", .{}));
 }

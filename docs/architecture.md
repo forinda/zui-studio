@@ -104,9 +104,9 @@ Read and written by `src/project/Manifest.zig` (`Manifest.load`, `write`):
 |---|---|---|---|
 | `.format` | integer | (required) | 1 now; an older one upgraded a step at a time, a newer one refused (`TooNew`), the file left alone |
 | `.id` | string | (required) | zui's app id rules: reverse DNS, two or more parts of `A-Z a-z 0-9 _ -`, none starting with a digit |
-| `.name` | string | (required) | 1 to 255 bytes of UTF-8, no control characters |
+| `.name` | string | (required) | 1 to 255 bytes of UTF-8, no control characters (C0, DEL, C1) |
 | `.icon` | path | none | |
-| `.windows` | windows by name | (required, one at least) | names Zig identifiers, once each; the first is the main window |
+| `.windows` | windows by name | (required, one at least) | names Zig identifiers, once each, at most 64; the first is the main window |
 | a window's `.title` | string | the app's name | as `.name`, may be empty |
 | a window's `.screen` | path | (required) | |
 | a window's `.size` | `.{ w, h }` | `.{ 800, 600 }` | sides 1 to 16384 |
@@ -114,12 +114,14 @@ Read and written by `src/project/Manifest.zig` (`Manifest.load`, `write`):
 | `.screens`, `.styles`, `.assets`, `.icons` | path | `"screens"`, `"styles/app.zon"`, `"assets"`, `"icons"` | |
 | `.single_instance` | bool | false | |
 | `.url_schemes` | strings | none | reverse DNS schemes (zui's `validScheme`), at most 16 |
-| `.packages` | `.{ .dep, .module }`s | none | `dep` as `build.zig.zon` names it; `module` a Zig identifier, each once |
-| `.plugins` | `.{ .dep, .step, .from }`s | none | `step` a Zig identifier, `from` a path |
+| `.packages` | `.{ .dep, .module }`s | none | `dep` as `build.zig.zon` names it; `module` a Zig identifier, each once; at most 256 |
+| `.plugins` | `.{ .dep, .step, .from }`s | none | `dep` as `build.zig.zon` names it, `step` a Zig identifier, `from` a path; at most 64 |
 
-A path is inside the project: relative, `/` between folders, no `..` part, no `\`, `:` or NUL. The file is at most
-64 KiB, braces at most 8 deep, only ZON's tokens; unknown fields, a name twice and wrong types are refused by ZON's
-parser, every refusal with its line and column (zui's `builder.Problem`). Written, fields come in the table's order
+A path is inside the project: 1 to 1024 bytes, relative, `/` between folders, no `..` part, no `\`, `:` or NUL. A
+dependency's name is 1 to 255 printable ASCII bytes, no space, `"` or `\`. The file is at most 64 KiB, and so is what
+`write` makes of it (a manifest past that once written is refused); braces at most 8 deep, only ZON's tokens, numbers
+of at most 32 bytes; unknown fields, a name twice and wrong types are refused by ZON's parser, every refusal with its
+line and column (zui's `builder.Problem`; a file past 64 KiB at its start, unread), replacing an earlier problem. Written, fields come in the table's order
 and those at their defaults are left out, so a file written and read again writes the same bytes.
 
 ### The generated build file
