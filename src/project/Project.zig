@@ -58,6 +58,8 @@ path: []u8,
 manifest: Manifest,
 state: Stored,
 design: Design,
+/// Whether a design file was there and read (an empty design is one).
+design_found: bool = false,
 
 /// Opens the project in folder `path`: its manifest read (a refusal
 /// `Manifest.load`'s error, said in `problem`), its state read.
@@ -90,7 +92,9 @@ pub fn open(gpa: Allocator, io: std.Io, path: []const u8, problem: ?*Manifest.Pr
         errdefer gpa.free(d);
         break :blk .{ .value = .{}, .gpa = gpa, .io = io, .opts = .{}, .dir = d, .name = try gpa.dupe(u8, design_file), .read_only = true, .problem = .unreadable };
     };
-    return .{ .gpa = gpa, .io = io, .path = owned, .manifest = manifest, .state = st, .design = design };
+    const found = !design.read_only and design.problem == null and
+        if (dir.statFile(io, state_dir ++ "/" ++ design_file, .{ .follow_symlinks = false })) |_| true else |_| false;
+    return .{ .gpa = gpa, .io = io, .path = owned, .manifest = manifest, .state = st, .design = design, .design_found = found };
 }
 
 /// Whether the project's `.zui-studio` is missing or a real folder (not

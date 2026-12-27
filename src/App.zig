@@ -104,7 +104,12 @@ doc_hash: ?u64 = null,
 unsaved: bool = false,
 save_due_ms: ?i64 = null,
 close_ask: bool = false,
+/// What "Save Changes?" was asked before: the window closing, or
+/// another project opening (New Project).
+close_then: enum { window, new_project } = .window,
 closed: bool = false,
+/// A fetch stopped: `build.zig.zon` put back once Zig is gone.
+pkg_stopping: bool = false,
 /// The failed save's info bar shown.
 save_bar: bool = false,
 /// Preferences: shown, its state, the Zig paths as typed.
@@ -276,13 +281,14 @@ pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) !void {
     }
     if (eql(u8, name, "close_save")) {
         app.close_ask = false;
-        if (app.saveNow()) app.closeNow(f);
+        if (app.saveNow()) return app.afterAsk(f);
         return;
     }
     if (eql(u8, name, "close_discard")) {
         app.close_ask = false;
         app.unsaved = false;
-        return app.closeNow(f);
+        app.save_due_ms = null;
+        return app.afterAsk(f);
     }
     if (eql(u8, name, "close_cancel")) app.close_ask = false;
     if (eql(u8, name, "pkg_add")) return app.addPackage(f);
@@ -296,7 +302,7 @@ pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) !void {
     if (std.mem.startsWith(u8, name, "pref_")) {
         // The probe starts again in the next frame: ask for it.
         f.redrawIn(1);
-        return app.preference(name);
+        return app.preference(name, f.time_ms);
     }
     if (eql(u8, name, "new")) app.doc = .{};
     if (eql(u8, name, "undo")) {
@@ -355,6 +361,7 @@ fn startJob(app: *App, f: *zui.Ui.Frame, kind: build_run.Kind) !void {
     const s = f.sources orelse return;
     const io = f.io orelse return;
     if (app.zig.usable() == null) return;
+    app.fetchStopped(true);
     var pin: toolchain.Pin = undefined;
     const zig = app.zig.usableVerified(io, &pin) orelse {
         // Not the program allowed any more: not run, asked about again.
@@ -383,7 +390,35 @@ fn startJob(app: *App, f: *zui.Ui.Frame, kind: build_run.Kind) !void {
 
 fn stopJob(app: *App) void {
     const s = app.sources orelse return;
-    if (app.job) |*j| j.stop(s);
+    if (app.job) |*j| {
+        if (j.running() and j.kind == .fetch) app.pkg_stopping = true;
+        j.stop(s);
+    }
+}
+
+/// A stopped fetch finished: `build.zig.zon` as it was before, once Zig
+/// can't write it any more (gone; `wait`: waited for, briefly).
+fn fetchStopped(app: *App, wait: bool) void {
+    if (!app.pkg_stopping) return;
+    const pid = if (app.job) |j| j.pid else null;
+    if (pid) |id| if (!build_run.gone(id)) {
+        if (!wait) return;
+        const io = app.io orelse return;
+        for (0..200) |_| {
+            if (build_run.gone(id)) break;
+            std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+        } else log.warn("zig fetch still there after Stop: build.zig.zon put back anyway", .{});
+    };
+    app.pkg_stopping = false;
+    defer app.pkg_adding.clearRetainingCapacity();
+    const before = app.pkg_before orelse return;
+    defer {
+        app.gpa.free(before);
+        app.pkg_before = null;
+    }
+    if (app.project) |p| if (app.io) |io| Project.writeAtomic(io, p.path, "build.zig.zon", before) catch |e| log.warn("build.zig.zon not put back: {t}", .{e});
+    app.pkg_status.clearRetainingCapacity();
+    app.pkg_status.print(app.gpa, "Stopped: {s} wasn't added.", .{app.pkg_adding.items}) catch {};
 }
 
 /// A line of the Build panel's own, in place of output.
@@ -396,6 +431,10 @@ fn buildNote(app: *App, comptime fmt: []const u8, args: anytype) !void {
 fn pollJob(app: *App, f: *zui.Ui.Frame) void {
     const s = f.sources orelse return;
     const j = if (app.job) |*j| j else return;
+    if (app.pkg_stopping) {
+        app.fetchStopped(false);
+        if (app.pkg_stopping) f.redrawIn(10);
+    }
     if (!j.running()) return;
     _ = j.poll(app.gpa, s, f.exits, &app.build_output);
     if (j.running()) f.redrawIn(100) else if (j.kind == .fetch) app.fetched(f) else if (j.failed()) app.bringForward(build_panel);
@@ -454,7 +493,7 @@ fn pasteNow(app: *App, f: *zui.Ui.Frame) !void {
 /// Whether edits are saved a moment after they stop (a preference, on
 /// by default).
 fn autosave(app: *const App) bool {
-    return if (app.settings) |st| st.getBool(setting_autosave) orelse true else true;
+    return app.pref_autosave;
 }
 
 /// A change to the design is an edit: copied into the project's design
@@ -467,14 +506,9 @@ fn keepDesign(app: *App, f: *zui.Ui.Frame) void {
         app.doc_hash = h;
         app.doc.store(app.gpa, &p.design.value) catch |e| log.warn("the design not kept: {t}", .{e});
         p.design.dirty = true;
-        if (app.autosave()) {
-            if (app.save_due_ms == null) app.save_due_ms = f.time_ms + p.design.opts.save_delay_ms;
-        } else app.unsaved = true;
-    }
-    // Autosave turned on with edits unsaved: saved as any edit.
-    if (app.unsaved and app.autosave() and app.save_due_ms == null) {
-        app.unsaved = false;
-        app.save_due_ms = f.time_ms + p.design.opts.save_delay_ms;
+        app.unsaved = true;
+        // A moment after the last edit.
+        if (app.autosave()) app.save_due_ms = f.time_ms + p.design.opts.save_delay_ms;
     }
     if (app.save_due_ms) |due| {
         if (f.time_ms >= due) {
@@ -509,6 +543,24 @@ fn closeNow(app: *App, f: *zui.Ui.Frame) void {
     f.closeWindow();
 }
 
+/// Autosave's pending save made now; whether nothing is left unsaved.
+fn settle(app: *App) bool {
+    if (app.save_due_ms != null) {
+        app.save_due_ms = null;
+        _ = app.saveNow();
+    }
+    return !app.unsaved;
+}
+
+/// "Save Changes?" answered Save (saved) or Don't Save: what it was
+/// asked before goes on.
+fn afterAsk(app: *App, f: *zui.Ui.Frame) !void {
+    switch (app.close_then) {
+        .window => app.closeNow(f),
+        .new_project => try app.createProject(f),
+    }
+}
+
 /// What the failed save's bar says.
 fn saveWords(app: *const App, ui: *Ui) []const u8 {
     const p = app.project orelse return "";
@@ -530,6 +582,7 @@ fn addPackage(app: *App, f: *zui.Ui.Frame) !void {
     if (whyNoAdd(app).len > 0) return;
     const s = f.sources orelse return;
     const io = f.io orelse return;
+    app.fetchStopped(true);
     app.pkg_status.clearRetainingCapacity();
     const name = std.mem.trim(u8, app.pkg_name.items, " ");
     const url = std.mem.trim(u8, app.pkg_url.items, " ");
@@ -644,9 +697,15 @@ fn openDiag(app: *App, f: *zui.Ui.Frame, index: []const u8) !void {
 
 /// A preference edited: kept (the studio's settings, the project's
 /// manifest) and the Zig looked for again.
-fn preference(app: *App, name: []const u8) !void {
+fn preference(app: *App, name: []const u8, now: i64) !void {
     const eql = std.mem.eql;
     if (eql(u8, name, "pref_autosave")) {
+        // Off: a save on its way dropped, the edits unsaved; on: they're
+        // saved as an edit is.
+        if (!app.pref_autosave) app.save_due_ms = null else if (app.unsaved and app.save_due_ms == null) {
+            if (app.project) |p| app.save_due_ms = now + p.design.opts.save_delay_ms;
+        }
+        // Kept for later runs where the studio has settings.
         const st = if (app.settings) |*st| st else return;
         st.setBool(setting_autosave, app.pref_autosave) catch |e| return log.warn("autosave not kept: {t}", .{e});
         st.save() catch |e| log.warn("the studio's settings not saved: {t}", .{e});
@@ -877,6 +936,12 @@ fn createProject(app: *App, f: *zui.Ui.Frame) !void {
     const v = &app.new_form.values;
     const path = v.folder.items;
     const io = f.io orelse return app.say("The project can't be written from here.", .{});
+    // The project open replaced: its unsaved changes asked about first.
+    if (app.project != null and !app.settle()) {
+        app.close_then = .new_project;
+        app.close_ask = true;
+        return;
+    }
     const existing: starter.Existing = if (std.mem.eql(u8, path, app.new_confirmed.items)) .add_beside else .refuse;
     var left: starter.Leftover = .{};
     starter.create(app.gpa, io, path, .{ .name = v.name.items, .id = v.id.items, .left = &left }, existing) catch |e| return switch (e) {
@@ -923,7 +988,9 @@ pub fn openProject(app: *App, gpa: std.mem.Allocator, io: std.Io, path: []const 
     app.layout = initial_layout;
     if (p.state.value.layout.items.len > 0) app.layout = withEveryPanel(w.DockLayout.parse(p.state.value.layout.items, &panels) catch initial_layout);
     // The design as saved; none yet, the one shown stays.
-    if (p.design.value.nodes.items.len > 0) app.doc = .fromStored(&p.design.value);
+    if (p.design_found) app.doc = .fromStored(&p.design.value);
+    // Undo is of this design's edits only.
+    app.history.clear();
     app.doc_hash = null;
     const sel = p.state.value.selected;
     app.doc.select(if (sel) |k| (if (k < app.doc.len) @intCast(k) else null) else null);
@@ -942,9 +1009,11 @@ fn finiteOr(v: f32, default: f32) f32 {
 pub fn closeProject(app: *App) void {
     const p = if (app.project) |*p| p else return;
     app.keep(p) catch |e| log.warn("the studio's state for the project not kept: {t}", .{e});
-    // What it built or runs ends with it.
+    // What it built or runs ends with it (a fetch's build.zig.zon put back).
     app.stopJob();
+    app.fetchStopped(true);
     app.job = null;
+    app.history.clear();
     // Autosave's pending save made now.
     if (app.save_due_ms != null) _ = app.saveNow();
     app.save_due_ms = null;
@@ -981,12 +1050,13 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
         break;
     };
     app.keepDesign(f);
-    f.title = if (app.unsaved) "• zui Studio" else "zui Studio";
+    f.title = if (app.unsaved and app.save_due_ms == null) "• zui Studio" else "zui Studio";
     if (f.close_requested) {
-        if (app.unsaved) app.close_ask = true else {
-            // Autosave's pending save first.
-            if (app.save_due_ms != null) _ = app.saveNow();
-            app.closeNow(f);
+        // Autosave's pending save first; what's still unsaved (autosave
+        // off, a save that failed) asked about.
+        if (app.settle()) app.closeNow(f) else {
+            app.close_then = .window;
+            app.close_ask = true;
         }
     }
     try app.tookFolder(f);
@@ -1029,7 +1099,7 @@ fn screen(app: *const App, ui: *Ui) void {
         packagesDialog(app, ui),
         ui.dialog("Save Changes?", .close_ask).set(.width, .fixed(420)).on(.close, .{ .action = "close_cancel" }).mount(.{
             ui.column().set(.padding, .all(.lg)).set(.gap, .md).set(.width, .grow).mount(.{
-                ui.label("The design has changes that aren't saved. Save them before closing?").set(.wrap, true).set(.width, .grow),
+                ui.label(if (app.close_then == .new_project) "The design has changes that aren't saved. Save them before the new project opens?" else "The design has changes that aren't saved. Save them before closing?").set(.wrap, true).set(.width, .grow),
                 ui.row().set(.gap, .sm).set(.width, .grow).set(.main_align, .end).mount(.{
                     ui.button("Don't Save").on(.click, .{ .action = "close_discard" }),
                     ui.button("Cancel").on(.click, .{ .action = "close_cancel" }),

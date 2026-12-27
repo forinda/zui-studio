@@ -898,6 +898,7 @@ test "autosave off: the title marks unsaved changes; closing asks, each answer d
     defer s.deinit();
     defer s.app.closeProject();
     try s.app.settings.?.setBool("autosave", false);
+    s.app.pref_autosave = false;
     var b: [128]u8 = undefined;
     try openDesignProject(&s, &t, &b);
     s.app.doc.nodes[1].rect.x = 777;
@@ -1053,4 +1054,178 @@ test "nodes copied in one window paste in another with their fills and names; te
     try testing.expectEqual(@as(u16, 5), b.app.doc.len);
     try testing.expectEqual(Document.Kind.text, b.app.doc.nodes[4].kind);
     try testing.expectEqualStrings("Hello there", b.app.doc.nodes[4].name());
+}
+
+/// The window's clock run `ms` further, the frames due built.
+fn later(s: *Studio, ms: i64) !void {
+    s.win.?.advance(ms);
+    try s.run();
+}
+
+test "autosave waits a moment after the last edit, not the first" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var s = try studioIn(&t, "");
+    defer s.deinit();
+    defer s.app.closeProject();
+    var b: [128]u8 = undefined;
+    try openDesignProject(&s, &t, &b);
+    s.app.doc.nodes[1].rect.x = 1001;
+    try later(&s, 0);
+    try later(&s, 900);
+    s.app.doc.nodes[1].rect.x = 1002;
+    try later(&s, 0);
+    try later(&s, 900);
+    try testing.expect(!try movedTo(&t, "\"x\": 1002"));
+    try later(&s, 200);
+    try testing.expect(try movedTo(&t, "\"x\": 1002"));
+}
+
+fn editingPrefs(s: *Studio) !void {
+    try openPreferences(s);
+    zui.testing.click(try s.window(), try s.find(.{ .role = .list_item, .label = "Editing" }));
+    try s.run();
+}
+
+test "Save Automatically turned off works without the studio's settings, and drops a save on its way" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var s: Studio = .init();
+    defer s.deinit();
+    defer s.app.closeProject();
+    s.ui.reduced_motion = true;
+    var b: [128]u8 = undefined;
+    try openDesignProject(&s, &t, &b);
+    try editingPrefs(&s);
+    // An edit's save on its way, then autosave off: not saved.
+    s.app.doc.nodes[1].rect.x = 4242;
+    try later(&s, 0);
+    zui.testing.click(try s.window(), try s.find(.{ .role = .@"switch", .label = "Save Automatically" }));
+    try s.run();
+    try testing.expect(!(try s.find(.{ .role = .@"switch", .label = "Save Automatically" })).state.checked);
+    try later(&s, 1500);
+    try testing.expect(!try movedTo(&t, "\"x\": 4242"));
+    try testing.expect(std.mem.startsWith(u8, s.win.?.title(), "• "));
+    // Don't Save: nothing written as the project closes either.
+    (try s.window()).inject(.close);
+    try s.run();
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Don't Save" }));
+    try s.run();
+    s.app.closeProject();
+    try testing.expect(s.app.closed and !try movedTo(&t, "\"x\": 4242"));
+}
+
+test "a design saved empty opens empty; a project opened starts with no undo" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var s = try studioIn(&t, "");
+    defer s.deinit();
+    defer s.app.closeProject();
+    var b: [128]u8 = undefined;
+    try openDesignProject(&s, &t, &b);
+    try layerNamed(&s, "Ellipse 1");
+    zui.testing.press(try s.window(), .delete, .{});
+    try s.run();
+    try testing.expect(s.app.history.canUndo());
+    s.app.doc = .{};
+    _ = try s.window();
+    try s.run();
+    zui.testing.press(try s.window(), .s, .{ .ctrl = true });
+    try s.run();
+    s.app.closeProject();
+    s.app.doc = .sample();
+    try s.app.openProject(gpa, testing.io, try Project.testProject(&t, &b), null);
+    try testing.expectEqual(@as(u16, 0), s.app.doc.len);
+    try testing.expect(!s.app.history.canUndo());
+}
+
+test "New Project with changes unsaved asks first: Cancel keeps the project, Don't Save opens the new one" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var s = try studioIn(&t, "");
+    defer s.deinit();
+    defer s.app.closeProject();
+    s.ui.reduced_motion = true;
+    try s.app.settings.?.setBool("autosave", false);
+    s.app.pref_autosave = false;
+    var b: [2][128]u8 = undefined;
+    try openDesignProject(&s, &t, &b[0]);
+    const old = try gpa.dupe(u8, s.app.project.?.path);
+    defer gpa.free(old);
+    s.app.doc.nodes[1].rect.x = 3131;
+    _ = try s.window();
+    try s.run();
+    try openNewProject(&s);
+    try typeInto(&s, "Name", "Two");
+    try typeInto(&s, "Folder", try std.fmt.bufPrint(&b[1], ".zig-cache/tmp/{s}/two", .{t.sub_path}));
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Create" }));
+    try s.run();
+    const ask = try s.find(.{ .role = .dialog, .label = "Save Changes?" });
+    zui.testing.click(try s.window(), try zui.testing.Finder.of(&s.ui).within(ask).one(.{ .role = .button, .label = "Cancel" }));
+    try s.run();
+    try testing.expectEqualStrings(old, s.app.project.?.path);
+    try testing.expect(s.app.unsaved);
+    try testing.expectError(error.FileNotFound, t.dir.statFile(testing.io, "two/zui.zon", .{}));
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Create" }));
+    try s.run();
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Don't Save" }));
+    try s.run();
+    try testing.expect(std.mem.endsWith(u8, s.app.project.?.path, "two"));
+    try testing.expect(!try movedTo(&t, "\"x\": 3131"));
+}
+
+test "a window closing after its save failed asks, and stays open" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var s = try studioIn(&t, "");
+    defer s.deinit();
+    defer s.app.closeProject();
+    var b: [128]u8 = undefined;
+    try openDesignProject(&s, &t, &b);
+    try t.dir.createDirPath(testing.io, ".zui-studio");
+    var pb: [160]u8 = undefined;
+    const sd = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/.zui-studio\x00", .{t.sub_path});
+    _ = std.os.linux.chmod(sd[0 .. sd.len - 1 :0], 0o555);
+    defer _ = std.os.linux.chmod(sd[0 .. sd.len - 1 :0], 0o755);
+    s.app.doc.nodes[1].rect.x = 555;
+    (try s.window()).advance(1500);
+    try s.run();
+    _ = try s.find(.{ .role = .alert, .label_contains = "couldn't be saved" });
+    (try s.window()).inject(.close);
+    try s.run();
+    try testing.expect(!s.app.closed);
+    _ = try s.find(.{ .role = .dialog, .label = "Save Changes?" });
+    // Save failing again: still open.
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Save" }));
+    try s.run();
+    try testing.expect(!s.app.closed);
+}
+
+test "a fetch stopped puts build.zig.zon back as it was" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try packagesProject(&t);
+    try toolchain.fakeZig(&t, "bin/zig",
+        \\if [ "$1" = version ]; then echo 0.17.0; exit 0; fi
+        \\echo changed > build.zig.zon; exec sleep 30
+    );
+    var b: [2][128]u8 = undefined;
+    var s = try studioIn(&t, try std.fmt.bufPrint(&b[0], ".zig-cache/tmp/{s}/bin", .{t.sub_path}));
+    defer s.deinit();
+    defer s.app.closeProject();
+    try s.app.openProject(gpa, testing.io, try std.fmt.bufPrint(&b[1], ".zig-cache/tmp/{s}/proj", .{t.sub_path}), null);
+    try settleUntil(&s, zigKnown);
+    zui.testing.press(try s.window(), .p, .{ .ctrl = true, .shift = true });
+    try s.run();
+    try addPackage(&s, "greet", "/x");
+    var rb: [4096]u8 = undefined;
+    for (0..300) |_| {
+        if (std.mem.eql(u8, "changed\n", t.dir.readFile(testing.io, "proj/build.zig.zon", &rb) catch "")) break;
+        std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+    } else return error.TimedOut;
+    try testing.expect(building(&s.app));
+    zui.testing.press(try s.window(), .f5, .{ .shift = true });
+    try settleUntil(&s, fetchDone);
+    try testing.expectEqualStrings(zon_before, try t.dir.readFile(testing.io, "proj/build.zig.zon", &rb));
+    try testing.expect(std.mem.indexOf(u8, s.app.pkg_status.items, "wasn't added") != null);
 }

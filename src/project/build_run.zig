@@ -172,6 +172,13 @@ pub const Job = struct {
     /// Ends it and everything it started.
     pub fn stop(j: *Job, s: *Sources) void {
         const proc = j.proc orelse return;
+        // Its pid read first if it's waiting in the pipe (the rest of the
+        // output isn't kept).
+        if (j.pid == null) if (s.pipes(proc)) |ps| if (ps.stdout >= 0) {
+            var buf: [64]u8 = undefined;
+            const n = std.posix.read(ps.stdout, &buf) catch 0;
+            if (n > 0) _ = j.takeHead(buf[0..n]);
+        };
         if (j.pid) |pid| if (pid > 1) {
             _ = linux.kill(-pid, linux.SIG.KILL);
         };
@@ -212,6 +219,20 @@ pub const Job = struct {
         };
     }
 };
+
+/// Whether process `pid` is gone or dead (a zombie: it writes nothing
+/// more), by /proc.
+pub fn gone(pid: i32) bool {
+    var pb: [32]u8 = undefined;
+    const path = std.fmt.bufPrint(&pb, "/proc/{d}/stat", .{pid}) catch return true;
+    var buf: [512]u8 = undefined;
+    const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY }, 0) catch return true;
+    defer _ = linux.close(fd);
+    const n = std.posix.read(fd, &buf) catch return true;
+    const at = std.mem.lastIndexOfScalar(u8, buf[0..n], ')') orelse return true;
+    if (at + 2 >= n) return true;
+    return buf[at + 2] == 'Z' or buf[at + 2] == 'X';
+}
 
 /// An error Zig reported: where and what (slices of the output).
 pub const Diag = struct {
