@@ -4,13 +4,15 @@
 //! (`DockLayout.write`'s text), the screens open, each with its zoom and
 //! scroll, the one shown and the selection. The state is `zui.Persisted`:
 //! a file missing, broken (kept aside as `state.json.broken`) or written
-//! by a newer studio (left alone, never written) is the defaults; the
-//! project's own files are only ever read here. No UI.
+//! by a newer studio (left alone, never written) is the defaults, and so
+//! is a `.zui-studio` that is a link or a file (never followed, never
+//! written); the project's own files are only ever read here. No UI.
 
 const std = @import("std");
 const zui = @import("zui");
 const Manifest = @import("Manifest.zig");
 const Allocator = std.mem.Allocator;
+const log = std.log.scoped(.project);
 
 const Project = @This();
 
@@ -44,6 +46,7 @@ pub const State = struct {
 pub const Stored = zui.Persisted(State, .{});
 
 gpa: Allocator,
+io: std.Io,
 /// The project's folder (owned).
 path: []u8,
 manifest: Manifest,
@@ -65,13 +68,42 @@ pub fn open(gpa: Allocator, io: std.Io, path: []const u8, problem: ?*Manifest.Pr
     errdefer gpa.free(owned);
     const sdir = try std.fs.path.join(gpa, &.{ path, state_dir });
     defer gpa.free(sdir);
-    const state = try Stored.load(gpa, io, sdir, state_file, .{});
-    return .{ .gpa = gpa, .path = owned, .manifest = manifest, .state = state };
+    const state: Stored = if (stateDirSafe(io, dir)) try Stored.load(gpa, io, sdir, state_file, .{}) else blk: {
+        // Never followed: the defaults, never written (nothing read, so
+        // nothing is kept aside where a link points either).
+        log.info("{s} isn't a folder of the project's own (a link or a file): the studio's state isn't kept", .{state_dir});
+        const d = try gpa.dupe(u8, sdir);
+        errdefer gpa.free(d);
+        break :blk .{ .value = .{}, .gpa = gpa, .io = io, .opts = .{}, .dir = d, .name = try gpa.dupe(u8, state_file), .read_only = true, .problem = .unreadable };
+    };
+    return .{ .gpa = gpa, .io = io, .path = owned, .manifest = manifest, .state = state };
+}
+
+/// Whether the project's `.zui-studio` is missing or a real folder (not
+/// followed: a link to elsewhere, or a file, isn't).
+// ponytail: zui's `Persisted` takes a path, not an opened folder, so the
+// check is made before it reads and again before it saves; a swap between
+// the check and the save's open is a window left (z-ui gap: `Persisted`
+// on a `std.Io.Dir`).
+fn stateDirSafe(io: std.Io, dir: std.Io.Dir) bool {
+    const st = dir.statFile(io, state_dir, .{ .follow_symlinks = false }) catch |e| return e == error.FileNotFound;
+    return st.kind == .directory;
 }
 
 /// Closes the project, its state saved first when it changed (a failure
 /// logged: the state is the studio's, the project loses nothing).
 pub fn close(p: *Project) void {
+    if (!p.state.read_only) {
+        const safe = if (std.Io.Dir.cwd().openDir(p.io, p.path, .{})) |d| blk: {
+            var dd = d;
+            defer dd.close(p.io);
+            break :blk stateDirSafe(p.io, dd);
+        } else |_| false;
+        if (!safe) {
+            log.info("{s} changed to a link or a file: the studio's state isn't saved", .{state_dir});
+            p.state.read_only = true;
+        }
+    }
     p.state.deinit();
     p.manifest.deinit();
     p.gpa.free(p.path);
@@ -213,4 +245,56 @@ test "a project whose manifest doesn't read isn't opened" {
     defer problem.deinit();
     try testing.expectError(error.TooNew, open(testing.allocator, testing.io, path, &problem));
     try testing.expectError(error.FileNotFound, t.dir.statFile(testing.io, state_dir, .{}));
+}
+
+test "a .zui-studio that is a link or a file is never followed: the defaults, never written" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try testProject(&t, &buf);
+    // Elsewhere, a state file and a folder the link points to.
+    try t.dir.createDirPath(testing.io, "elsewhere");
+    const theirs = "{\"version\": 1, \"value\": {\"layout\": 7";
+    try t.dir.writeFile(testing.io, .{ .sub_path = "elsewhere/" ++ state_file, .data = theirs });
+    try t.dir.symLink(testing.io, "elsewhere", state_dir, .{ .is_directory = true });
+    {
+        var p = try open(testing.allocator, testing.io, path, null);
+        defer p.close();
+        try testing.expect(p.state.read_only);
+        try testing.expect(p.state.problem.? == .unreadable);
+        (try p.shownView()).zoom = 2;
+        p.state.changed(0);
+    }
+    var b2: [64]u8 = undefined;
+    try testing.expectEqualStrings(theirs, try t.dir.readFile(testing.io, "elsewhere/" ++ state_file, &b2));
+    try testing.expectEqual(1, try countIn(&t, "elsewhere"));
+    // A file in its place: the same.
+    try t.dir.deleteFile(testing.io, state_dir);
+    try t.dir.writeFile(testing.io, .{ .sub_path = state_dir, .data = "not a folder" });
+    var p = try open(testing.allocator, testing.io, path, null);
+    defer p.close();
+    try testing.expect(p.state.read_only);
+}
+
+test "a .zui-studio swapped for a link while open isn't written through" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try testProject(&t, &buf);
+    try t.dir.createDirPath(testing.io, "elsewhere");
+    var p = try open(testing.allocator, testing.io, path, null);
+    try t.dir.symLink(testing.io, "elsewhere", state_dir, .{ .is_directory = true });
+    (try p.shownView()).zoom = 2;
+    p.state.changed(0);
+    p.close();
+    try testing.expectEqual(0, try countIn(&t, "elsewhere"));
+}
+
+fn countIn(t: *std.testing.TmpDir, sub: []const u8) !usize {
+    var d = try t.dir.openDir(testing.io, sub, .{ .iterate = true });
+    defer d.close(testing.io);
+    var it = d.iterate();
+    var n: usize = 0;
+    while (try it.next(testing.io)) |_| n += 1;
+    return n;
 }

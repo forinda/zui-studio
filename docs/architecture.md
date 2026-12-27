@@ -195,7 +195,8 @@ Read when the project opens, saved when it closes. A missing file is the default
 (`state.json.broken`), the defaults; a newer studio's left alone and never written. Values out of range are brought
 in on opening (zoom to the studio's bounds, a scroll that isn't a number to its default, a selection past the
 document none, a layout that doesn't parse the studio's own). Only `.zui-studio/` is written: deleting it loses
-nothing of the project. Recent projects and settings in the config dir come with the splash.
+nothing of the project. A `.zui-studio` that is a link or a file (a cloned project's, say) is never followed: the
+state is the defaults and never written; the check is made again before the save. Recent projects and settings in the config dir come with the splash.
 
 ## Open details (decided when built)
 
