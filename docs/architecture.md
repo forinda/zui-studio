@@ -98,6 +98,32 @@ unknown fields refused with line and column, paths inside the project only: no `
 
 Version, package name and dependency URLs/hashes stay in `build.zig.zon`, not duplicated.
 
+Read and written by `src/project/Manifest.zig` (`Manifest.load`, `write`):
+
+| Field | Type | Default | Rules |
+|---|---|---|---|
+| `.format` | integer | (required) | 1 now; an older one upgraded a step at a time, a newer one refused (`TooNew`), the file left alone |
+| `.id` | string | (required) | zui's app id rules: reverse DNS, two or more parts of `A-Z a-z 0-9 _ -`, none starting with a digit |
+| `.name` | string | (required) | 1 to 255 bytes of UTF-8, no control characters (C0, DEL, C1) |
+| `.icon` | path | none | |
+| `.windows` | windows by name | (required, one at least) | names Zig identifiers, once each, at most 64; the first is the main window |
+| a window's `.title` | string | the app's name | as `.name`, may be empty |
+| a window's `.screen` | path | (required) | |
+| a window's `.size` | `.{ w, h }` | `.{ 800, 600 }` | sides 1 to 16384 |
+| a window's `.min_size` | `.{ w, h }` | `.{ 0, 0 }` (none) | no bigger than `.size` |
+| `.screens`, `.styles`, `.assets`, `.icons` | path | `"screens"`, `"styles/app.zon"`, `"assets"`, `"icons"` | |
+| `.single_instance` | bool | false | |
+| `.url_schemes` | strings | none | reverse DNS schemes (zui's `validScheme`), at most 16 |
+| `.packages` | `.{ .dep, .module }`s | none | `dep` as `build.zig.zon` names it; `module` a Zig identifier, each once, not `zui` or `project` (the generated build file's own); at most 256 |
+| `.plugins` | `.{ .dep, .step, .from }`s | none | `dep` as `build.zig.zon` names it, `step` a Zig identifier, `from` a path; at most 64 |
+
+A path is inside the project: 1 to 1024 bytes, relative, `/` between folders, no `..` part, no `\`, `:` or NUL. A
+dependency's name is 1 to 255 printable ASCII bytes, no space, `"` or `\`. The file is at most 64 KiB, and so is what
+`write` makes of it (a manifest past that once written is refused); braces at most 8 deep, only ZON's tokens, numbers
+of at most 32 bytes; unknown fields, a name twice and wrong types are refused by ZON's parser, every refusal with its
+line and column (zui's `builder.Problem`; a file past 64 KiB at its start, unread), replacing an earlier problem. Written, fields come in the table's order
+and those at their defaults are left out, so a file written and read again writes the same bytes.
+
 ### The generated build file
 
 `build/zui_project.zig` exports `pub fn add(b: *std.Build, exe: *std.Build.Step.Compile, opts) void`, which:
@@ -109,7 +135,51 @@ Version, package name and dependency URLs/hashes stay in `build.zig.zon`, not du
   typo-proof.
 
 The starter `build.zig` is ten-odd lines calling `add`; a person may add anything around it. The studio rewrites
-only `build/zui_project.zig`, and only when the manifest changes.
+only `build/zui_project.zig`, and only when the manifest or the folders it names change
+(`src/project/build_file.zig`'s `regenerate`: the same bytes for the same manifest and folders, screens sorted by
+path; written only when they differ).
+
+In the file: `pub const Options = struct { target, optimize }` and `pub fn add(b, exe, opts)`, called as
+`zui_project.add(b, exe, .{ .target = target, .optimize = optimize })`. It adds `zui` and each package's module to
+`exe`'s root module (`b.dependency(dep, .{ .target, .optimize })`: a package takes the app's target), and makes the
+`project` module from its own source (a string in the file, written by `addWriteFiles` with a copy of the styles
+file), each screen an anonymous import by its path (so an error in one names `screens/main.zon:3:51`), the assets
+(`assetSet`) and icons (`iconSet`, a folder of SVGs) as `assets` and `icons`; a folder that isn't there an empty
+module, no styles file `styles = null`.
+
+The `project` module:
+
+| Declaration | What |
+|---|---|
+| `app_id`, `name`, `single_instance`, `url_schemes` | the manifest's |
+| `assets`, `icons` | the `assetSet` and `iconSet` modules (`App.icons = @import("project").icons` for screens' `.icon`s) |
+| `styles` | the styles file's bytes, or null |
+| `Window`, `windows` | name, title (the app's name when none), size, least size and screen name of each window, the main one first |
+| `Screens(App)` | a struct of `zui.builder.Screen(App)`s, one a screen file (named by its path less the screens folder and `.zon`, other characters `_`: `screens/sign-in.zon` is `sign_in`; `zui` and `App`, which the struct refers to, are `zui_` and `App_`), checked against `App` when used |
+| `build(App)` | a frame function: the main window's title and screen, `App.slots` filling its slots when it has them |
+| `setUp(ui, &styles)` | the app id, the assets registered, the styles loaded into `ui.styles` |
+| `run(App, init, &app)` | opens the main window at its size and least size and runs the app: the whole of a starter's `main` |
+
+`testdata/project` (a screen, an asset, an icon, a package of its own) is built by the studio's `zig build test` as
+a person would build it, offline (`zig build install test --system <the studio's zig-pkg>`), its own test drawing the
+first frame headless; `testdata/bad_screen` must fail with the screen file named. `zig build project -- regenerate
+<dir>` writes a project's file (the testdata's are committed, and a test checks they are what the studio writes).
+
+### New Project
+
+File › New Project… (Ctrl+Shift+N) asks a name, an app id (`org.example.` and the name's letters and digits,
+following the name until edited) and the project's folder (typed, or the folder chooser portal's), checked by
+`zui.Form` rules (the id by zui's app id rule, said in words). `src/project/starter.zig` writes the starter: `zui.zon`,
+a short `build.zig` calling `zui_project.add`, `build.zig.zon` (zui at the studio's own version, read from the
+studio's `build.zig.zon`; a package name and fingerprint made from the name), `build/zui_project.zig`, `src/main.zig`
+(`project.run`, and a test drawing the first frame headless), `src/App.zig` (`Msg`, `update`, `icons`),
+`screens/main.zon` (a title and a button), `styles/app.zon`, `assets/.gitkeep`, `icons/.gitkeep` and a `.gitignore`
+(`zig-out/`, `.zig-cache/`, `zig-pkg/`, `.zui-studio/`). It is written into a temporary folder beside the project's,
+then renamed into place: a failure leaves nothing. A folder that isn't empty is refused; Create pressed again for the
+same folder adds the starter beside what's there, refused if any of its top-level entries is already there: each
+entry moved in without replacing one made since the check (on Linux `renameat2`'s `RENAME_NOREPLACE`; elsewhere a look
+then a rename for now), those moved before a refusal or failure moved back out (one that can't be: `PartlyInstalled`, the dialog naming the files left). The
+studio's `zig build test` writes a starter and builds and tests it offline as the test project is.
 
 ### Packages
 
@@ -137,9 +207,17 @@ only `build/zui_project.zig`, and only when the manifest changes.
 Layouts, open screens, zoom and recent selection go in `.zui-studio/` inside the project (gitignored by the
 starter `.gitignore`); recent projects and global settings in the studio's own config dir (`zui.paths`).
 
+`.zui-studio/state.json` (`src/project/Project.zig`), a `zui.Persisted` file: `layout` (`DockLayout.write`'s
+text), `open` (each screen open: its path, `zoom`, `pan_x`, `pan_y`), `shown` (an index into `open`), `selected`.
+Read when the project opens, saved when it closes. A missing file is the defaults; a broken one kept aside
+(`state.json.broken`), the defaults; a newer studio's left alone and never written. Values out of range are brought
+in on opening (zoom to the studio's bounds, a scroll that isn't a number to its default, a selection past the
+document none, a layout that doesn't parse the studio's own). Only `.zui-studio/` is written: deleting it loses
+nothing of the project. A `.zui-studio` that is a link or a file (a cloned project's, say), or a `state.json` in it
+that is a link, is never followed: the state is the defaults and never written; the check is made again before the
+save. Opening the project already open saves the studio's state for it first, so it comes back as shown. Recent projects and settings in the config dir come with the splash.
+
 ## Open details (decided when built)
 
-- The exact generated `project` module's API (names of its declarations), within "typed, checked at compile time".
-- How the starter `App.zig` looks (a message union and an `update`, as zui's builder examples).
 - The Build panel's look; error-line parsing beyond `file:line:col: error:`.
 - Whether Add Package can also take a local path (`.path` dependencies).

@@ -16,11 +16,16 @@ pub fn main(init: std.process.Init) !void {
     var window = try zui.Window.openFromEnv(gpa, init.environ_map, "zui Studio", null);
     defer window.close();
     window.setAppId("org.forinda.ZuiStudio") catch {};
-    var app: App = .{};
+    var app: App = try .init(gpa);
+    defer app.deinit();
     try ui.run(init.io, &window, &app, App.build);
 }
 
 test {
     _ = @import("Document.zig");
     _ = @import("tests.zig");
+    _ = @import("project/Manifest.zig");
+    _ = @import("project/build_file.zig");
+    _ = @import("project/Project.zig");
+    _ = @import("project/starter.zig");
 }

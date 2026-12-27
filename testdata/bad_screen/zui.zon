@@ -1,0 +1,6 @@
+.{
+    .format = 1,
+    .id = "org.example.badscreen",
+    .name = "Bad Screen",
+    .windows = .{ .main = .{ .screen = "screens/main.zon" } },
+}

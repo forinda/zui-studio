@@ -1,0 +1,5 @@
+.{ .column = .{ .padding = .xl, .gap = .md, .children = .{
+    .{ .label = .{ .text = "Hello from a package", .role = .title } },
+    .{ .icon = .{ .icon = .star } },
+    .{ .button = .{ .text = "Click", .on_click = .clicked, .style_name = "accent" } },
+} } }

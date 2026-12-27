@@ -1,0 +1,4 @@
+.{ .column = .{ .children = .{
+    .{ .label = .{ .text = "Hi" } },
+    .{ .button = .{ .text = "Click", .on_click = .not_a_message } },
+} } }
