@@ -1285,3 +1285,81 @@ test "New Project's folder with no home and no root set starts empty, as before"
     try testing.expectEqualStrings("", try folderValue(&s));
     try testing.expectEqualStrings("", s.app.chooserOptions().current_folder);
 }
+
+test "an applied Zig for all projects is used without the studio's settings" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try toolchain.fakeZig(&t, "old/zig", "echo 0.16.0");
+    var s: Studio = .init();
+    defer s.deinit();
+    s.ui.reduced_motion = true;
+    try openPreferences(&s);
+    try settleUntil(&s, zigKnown);
+    var b: [128]u8 = undefined;
+    try typeInto(&s, "Zig for All Projects", try std.fmt.bufPrint(&b, ".zig-cache/tmp/{s}/old/zig", .{t.sub_path}));
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Apply" }));
+    try settleUntil(&s, zigKnown);
+    _ = try s.find(.{ .label_contains = "is Zig 0.16.0; zui needs 0.17." });
+}
+
+test "a project with no design opens on the studio's own, not the last project's canvas" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var s = try studioIn(&t, "");
+    defer s.deinit();
+    defer s.app.closeProject();
+    s.app.pref_autosave = false;
+    var b: [2][128]u8 = undefined;
+    try openDesignProject(&s, &t, &b[0]);
+    s.app.doc.nodes[1].rect.x = 9999;
+    _ = try s.window();
+    try s.run();
+    // Don't Save, then another project with no design file.
+    s.app.unsaved = false;
+    try t.dir.createDirPath(testing.io, "other");
+    try t.dir.writeFile(testing.io, .{ .sub_path = "other/zui.zon", .data = Project.manifest_text });
+    try s.app.openProject(gpa, testing.io, try std.fmt.bufPrint(&b[1], ".zig-cache/tmp/{s}/other", .{t.sub_path}), null);
+    try testing.expect(s.app.doc.nodes[1].rect.x != 9999);
+}
+
+test "a stopped fetch whose build.zig.zon can't be put back keeps it to put back, said, and does before the next change" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try packagesProject(&t);
+    try toolchain.fakeZig(&t, "bin/zig",
+        \\if [ "$1" = version ]; then echo 0.17.0; exit 0; fi
+        \\echo changed > build.zig.zon; exec sleep 30
+    );
+    var b: [2][128]u8 = undefined;
+    var s = try studioIn(&t, try std.fmt.bufPrint(&b[0], ".zig-cache/tmp/{s}/bin", .{t.sub_path}));
+    defer s.deinit();
+    defer s.app.closeProject();
+    try s.app.openProject(gpa, testing.io, try std.fmt.bufPrint(&b[1], ".zig-cache/tmp/{s}/proj", .{t.sub_path}), null);
+    try settleUntil(&s, zigKnown);
+    zui.testing.press(try s.window(), .p, .{ .ctrl = true, .shift = true });
+    try s.run();
+    try addPackage(&s, "greet", "/x");
+    var rb: [4096]u8 = undefined;
+    for (0..300) |_| {
+        if (std.mem.eql(u8, "changed\n", t.dir.readFile(testing.io, "proj/build.zig.zon", &rb) catch "")) break;
+        std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+    } else return error.TimedOut;
+    var pb: [160]u8 = undefined;
+    const pd = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/proj\x00", .{t.sub_path});
+    _ = std.os.linux.chmod(pd[0 .. pd.len - 1 :0], 0o555);
+    defer _ = std.os.linux.chmod(pd[0 .. pd.len - 1 :0], 0o755);
+    zui.testing.press(try s.window(), .f5, .{ .shift = true });
+    try settleUntil(&s, notBuilding);
+    for (0..50) |_| {
+        if (std.mem.indexOf(u8, s.app.pkg_status.items, "couldn't be put back") != null) break;
+        _ = try s.window();
+        try s.run();
+        std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+    } else return error.TimedOut;
+    try testing.expect(s.app.pkg_before != null);
+    _ = std.os.linux.chmod(pd[0 .. pd.len - 1 :0], 0o755);
+    // The next change puts it back first (this one refused after).
+    try addPackage(&s, "my-pkg", "/x");
+    try testing.expectEqualStrings(zon_before, try t.dir.readFile(testing.io, "proj/build.zig.zon", &rb));
+    try testing.expect(s.app.pkg_before == null);
+}

@@ -116,8 +116,13 @@ close_ask: bool = false,
 /// another project opening (New Project).
 close_then: enum { window, new_project } = .window,
 closed: bool = false,
-/// A fetch stopped: `build.zig.zon` put back once Zig is gone.
+/// A fetch stopped: `build.zig.zon` put back once Zig is gone (kept,
+/// with `pkg_before`, while it can't be written: tried again before the
+/// next package change, `pkg_restore_failed`).
 pkg_stopping: bool = false,
+pkg_restore_failed: bool = false,
+/// The Zig for all projects as applied (the settings' when there are).
+zig_global: std.ArrayList(u8) = .empty,
 /// The failed save's info bar shown.
 save_bar: bool = false,
 /// Preferences: shown, its state, the Zig paths as typed.
@@ -166,6 +171,7 @@ pub fn useSettings(app: *App, settings: zui.Settings) !void {
     if (app.settings) |*old| old.deinit();
     app.settings = settings;
     try set(app.gpa, &app.pref_zig, settings.getString(setting_zig) orelse "");
+    try set(app.gpa, &app.zig_global, app.pref_zig.items);
     try set(app.gpa, &app.pref_zls, settings.getString(setting_zls) orelse "");
     app.pref_autosave = settings.getBool(setting_autosave) orelse true;
     app.zig_owed = true;
@@ -182,7 +188,7 @@ pub fn deinit(app: *App) void {
     app.closeProject();
     app.history.deinit();
     app.new_form.deinit();
-    for ([_]*std.ArrayList(u8){ &app.new_auto_id, &app.new_auto_folder, &app.new_parent, &app.new_note, &app.new_confirmed, &app.pref_zig, &app.pref_zig_project, &app.pref_zls, &app.zig_session_record, &app.build_output, &app.build_opened, &app.pkg_name, &app.pkg_url, &app.pkg_status, &app.pkg_adding }) |l| l.deinit(app.gpa);
+    for ([_]*std.ArrayList(u8){ &app.new_auto_id, &app.new_auto_folder, &app.new_parent, &app.new_note, &app.new_confirmed, &app.pref_zig, &app.pref_zig_project, &app.pref_zls, &app.zig_session_record, &app.build_output, &app.build_opened, &app.pkg_name, &app.pkg_url, &app.pkg_status, &app.pkg_adding, &app.zig_global }) |l| l.deinit(app.gpa);
     if (app.pkg_before) |bytes| app.gpa.free(bytes);
     app.prefs.deinit(app.gpa);
     app.zig.deinit(app.sources);
@@ -419,16 +425,29 @@ fn fetchStopped(app: *App, wait: bool) void {
             std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
         } else log.warn("zig fetch still there after Stop: build.zig.zon put back anyway", .{});
     };
+    if (app.pkg_before) |before| if (app.project) |p| if (app.io) |io| {
+        Project.writeAtomic(io, p.path, "build.zig.zon", before) catch |e| {
+            // Kept to put back before the next change.
+            log.warn("build.zig.zon not put back: {t}", .{e});
+            app.pkg_restore_failed = true;
+            app.pkg_status.clearRetainingCapacity();
+            app.pkg_status.print(app.gpa, "Stopped, but build.zig.zon couldn't be put back as it was ({t}): it's tried again before the next package change.", .{e}) catch {};
+            return;
+        };
+    };
     app.pkg_stopping = false;
-    defer app.pkg_adding.clearRetainingCapacity();
-    const before = app.pkg_before orelse return;
-    defer {
-        app.gpa.free(before);
-        app.pkg_before = null;
-    }
-    if (app.project) |p| if (app.io) |io| Project.writeAtomic(io, p.path, "build.zig.zon", before) catch |e| log.warn("build.zig.zon not put back: {t}", .{e});
+    app.pkg_restore_failed = false;
+    if (app.pkg_before) |before| app.gpa.free(before);
+    app.pkg_before = null;
     app.pkg_status.clearRetainingCapacity();
     app.pkg_status.print(app.gpa, "Stopped: {s} wasn't added.", .{app.pkg_adding.items}) catch {};
+    app.pkg_adding.clearRetainingCapacity();
+}
+
+/// Whether a package change must wait: something runs, or a stopped
+/// fetch is still being undone.
+fn pkgBusy(app: *const App) bool {
+    return app.building() or (app.pkg_stopping and !app.pkg_restore_failed);
 }
 
 /// A line of the Build panel's own, in place of output.
@@ -441,7 +460,7 @@ fn buildNote(app: *App, comptime fmt: []const u8, args: anytype) !void {
 fn pollJob(app: *App, f: *zui.Ui.Frame) void {
     const s = f.sources orelse return;
     const j = if (app.job) |*j| j else return;
-    if (app.pkg_stopping) {
+    if (app.pkg_stopping and !app.pkg_restore_failed) {
         app.fetchStopped(false);
         if (app.pkg_stopping) f.redrawIn(10);
     }
@@ -581,7 +600,7 @@ fn saveWords(app: *const App, ui: *Ui) []const u8 {
 /// Why Add can't be pressed now, in words; "" when it can.
 fn whyNoAdd(app: *const App) []const u8 {
     if (app.zig.usable() == null) return "Choose a Zig 0.17 in Preferences › Zig";
-    if (app.building()) return "Wait for what's running, or stop it";
+    if (app.pkgBusy()) return "Wait for what's running, or stop it";
     return "";
 }
 
@@ -589,10 +608,11 @@ fn whyNoAdd(app: *const App) []const u8 {
 /// project's folder, `build.zig.zon` kept to put back.
 fn addPackage(app: *App, f: *zui.Ui.Frame) !void {
     const p = if (app.project) |*p| p else return;
+    app.fetchStopped(true);
+    if (app.pkg_stopping) return;
     if (whyNoAdd(app).len > 0) return;
     const s = f.sources orelse return;
     const io = f.io orelse return;
-    app.fetchStopped(true);
     app.pkg_status.clearRetainingCapacity();
     const name = std.mem.trim(u8, app.pkg_name.items, " ");
     const url = std.mem.trim(u8, app.pkg_url.items, " ");
@@ -675,7 +695,8 @@ fn putBack(app: *App, io: std.Io, path: []const u8, now: ?[]const u8, before: []
 fn removePackage(app: *App, f: *zui.Ui.Frame, name: []const u8) !void {
     const p = if (app.project) |*p| p else return;
     const io = f.io orelse return;
-    if (app.building()) return;
+    app.fetchStopped(true);
+    if (app.building() or app.pkg_stopping) return;
     app.pkg_status.clearRetainingCapacity();
     p.removePackage(name) catch |e| {
         if (e == error.Unreadable) return app.pkg_status.print(app.gpa, "{s} couldn't be removed: {s}", .{ name, packages.unreadable_words });
@@ -724,6 +745,7 @@ fn preference(app: *App, name: []const u8, now: i64) !void {
     if (eql(u8, name, "pref_apply")) {
         // Only Apply takes what's typed: nothing typed on the way is
         // looked at, run or allowed.
+        try set(app.gpa, &app.zig_global, app.pref_zig.items);
         if (app.settings) |*st| {
             for ([_]struct { []const u8, []const u8 }{ .{ setting_zig, app.pref_zig.items }, .{ setting_zls, app.pref_zls.items } }) |kv| {
                 if (kv[1].len == 0) st.remove(kv[0]) else st.setString(kv[0], kv[1]) catch |e| log.warn("{s} not kept: {t}", .{ kv[0], e });
@@ -760,7 +782,7 @@ fn zigChoice(app: *const App, io: std.Io, buf: []u8, pin: *?toolchain.Pin) toolc
     pin.* = if (allowed) |a| a.pin else null;
     return .{
         .project = if (allowed) |a| a.path else null,
-        .global = if (app.settings) |st| st.getString(setting_zig) else null,
+        .global = if (app.zig_global.items.len > 0) app.zig_global.items else null,
     };
 }
 
@@ -1047,7 +1069,8 @@ pub fn openProject(app: *App, gpa: std.mem.Allocator, io: std.Io, path: []const 
     app.layout = initial_layout;
     if (p.state.value.layout.items.len > 0) app.layout = withEveryPanel(w.DockLayout.parse(p.state.value.layout.items, &panels) catch initial_layout);
     // The design as saved; none yet, the one shown stays.
-    if (p.design_found) app.doc = .fromStored(&p.design.value);
+    // No design yet: the studio's own, never the last project's canvas.
+    app.doc = if (p.design_found) .fromStored(&p.design.value) else .sample();
     // Undo is of this design's edits only.
     app.history.clear();
     app.doc_hash = null;
@@ -1071,6 +1094,15 @@ pub fn closeProject(app: *App) void {
     // What it built or runs ends with it (a fetch's build.zig.zon put back).
     app.stopJob();
     app.fetchStopped(true);
+    // Not put back even now: never written into another project.
+    if (app.pkg_stopping) {
+        log.warn("build.zig.zon of {s} not put back after a stopped fetch", .{p.path});
+        app.pkg_stopping = false;
+        app.pkg_restore_failed = false;
+        if (app.pkg_before) |before| app.gpa.free(before);
+        app.pkg_before = null;
+        app.pkg_adding.clearRetainingCapacity();
+    }
     app.job = null;
     app.history.clear();
     // Autosave's pending save made now.
@@ -1272,7 +1304,7 @@ fn packagesDialog(app: *const App, ui: *Ui) Ui.Node {
         if (p.manifest.packages.len == 0) _ = list.mount(.{ui.label("No packages yet.")});
         for (p.manifest.packages) |q| _ = list.mount(.{ui.row().set(.gap, .sm).set(.width, .grow).set(.cross_align, .center).mount(.{
             ui.label(q.dep).set(.width, .grow),
-            ui.button(ui.fmt("Remove {s}", .{q.dep})).set(.disabled, app.building()).on(.click, .{ .action = ui.fmt("pkg_remove_{s}", .{q.dep}) }),
+            ui.button(ui.fmt("Remove {s}", .{q.dep})).set(.disabled, app.pkgBusy()).on(.click, .{ .action = ui.fmt("pkg_remove_{s}", .{q.dep}) }),
         })});
     }
     const why = whyNoAdd(app);
