@@ -12,6 +12,7 @@ const canvas = @import("canvas.zig");
 const Project = @import("project/Project.zig");
 const Manifest = @import("project/Manifest.zig");
 const starter = @import("project/starter.zig");
+const toolchain = @import("project/toolchain.zig");
 const log = std.log.scoped(.studio);
 
 const App = @This();
@@ -45,6 +46,23 @@ new_auto_id: std.ArrayList(u8) = .empty,
 new_note: std.ArrayList(u8) = .empty,
 new_confirmed: std.ArrayList(u8) = .empty,
 new_choosing: ?u32 = null,
+/// Where Zig is looked for (`main` fills it from the environment).
+places: toolchain.Places = .{},
+/// The studio's own settings (`zui.Settings`, in its config folder);
+/// null: none kept (tests, or no config folder).
+settings: ?zui.Settings = null,
+/// The Zig projects are built with, being looked for or found.
+zig: toolchain.Probe,
+/// The probe owes a start (the choice or the project changed).
+zig_owed: bool = true,
+/// The frame loop's sources, kept for `deinit` to stop what runs.
+sources: ?*zui.Sources = null,
+/// Preferences: shown, its state, the Zig paths as typed.
+prefs_open: bool = false,
+prefs: w.Preferences = .{},
+pref_zig: std.ArrayList(u8) = .empty,
+pref_zig_project: std.ArrayList(u8) = .empty,
+pref_zls: std.ArrayList(u8) = .empty,
 
 /// New Project's fields.
 pub const NewFields = struct {
@@ -76,13 +94,30 @@ fn idOk(_: ?*const anyopaque, v: []const u8) bool {
 
 /// The studio's state, its project closed.
 pub fn init(gpa: std.mem.Allocator) !App {
-    return .{ .gpa = gpa, .new_form = try .init(gpa, .{}, .{ .rules = &new_rules, .show = .blur }) };
+    return .{ .gpa = gpa, .zig = .init(gpa), .new_form = try .init(gpa, .{}, .{ .rules = &new_rules, .show = .blur }) };
 }
+
+/// Takes `settings` (the studio's own), the paths they keep shown in
+/// Preferences.
+pub fn useSettings(app: *App, settings: zui.Settings) !void {
+    if (app.settings) |*old| old.deinit();
+    app.settings = settings;
+    try set(app.gpa, &app.pref_zig, settings.getString(setting_zig) orelse "");
+    try set(app.gpa, &app.pref_zls, settings.getString(setting_zls) orelse "");
+    app.zig_owed = true;
+}
+
+/// The settings' keys.
+pub const setting_zig = "zig.path";
+pub const setting_zls = "zls.path";
 
 pub fn deinit(app: *App) void {
     app.closeProject();
     app.new_form.deinit();
-    for ([_]*std.ArrayList(u8){ &app.new_auto_id, &app.new_note, &app.new_confirmed }) |l| l.deinit(app.gpa);
+    for ([_]*std.ArrayList(u8){ &app.new_auto_id, &app.new_note, &app.new_confirmed, &app.pref_zig, &app.pref_zig_project, &app.pref_zls }) |l| l.deinit(app.gpa);
+    app.prefs.deinit(app.gpa);
+    app.zig.deinit(app.sources);
+    if (app.settings) |*st| st.deinit();
     app.* = undefined;
 }
 
@@ -119,6 +154,7 @@ fn actions(app: *const App, f: *zui.Ui.Frame) ![]zui.Action {
         .{ .name = "tool_text", .label = "Text", .shortcut = .{ .key = .t }, .checked = app.tool == .text },
         .{ .name = "tool_hand", .label = "Hand", .shortcut = .{ .key = .h }, .checked = app.tool == .hand },
         .{ .name = "new_project", .label = "New Project…", .shortcut = .{ .key = .n, .mods = .{ .ctrl = true, .shift = true } } },
+        .{ .name = "preferences", .label = "Preferences", .shortcut = .ctrl(.comma) },
     });
 }
 
@@ -128,6 +164,7 @@ pub const max_zoom = 8;
 pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) !void {
     const name = msg.action;
     if (std.mem.startsWith(u8, name, "new_")) return app.newProject(f, name);
+    if (std.mem.startsWith(u8, name, "pref_")) return app.preference(name);
     const eql = std.mem.eql;
     if (eql(u8, name, "new")) app.doc = .{};
     if (eql(u8, name, "zoom_in")) app.zoom = @min(max_zoom, app.zoom * 1.25);
@@ -137,9 +174,69 @@ pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) !void {
         app.pan = .{ 48, 48 };
     }
     if (eql(u8, name, "about")) app.about_open = true;
+    if (eql(u8, name, "preferences")) app.prefs_open = true;
     if (std.mem.startsWith(u8, name, "tool_")) {
         if (std.meta.stringToEnum(Tool, name["tool_".len..])) |t| app.tool = t;
     }
+}
+
+/// A preference edited: kept (the studio's settings, the project's
+/// manifest) and the Zig looked for again.
+fn preference(app: *App, name: []const u8) !void {
+    const eql = std.mem.eql;
+    if (eql(u8, name, "pref_zig") or eql(u8, name, "pref_zls")) {
+        const st = if (app.settings) |*st| st else return;
+        const text = if (eql(u8, name, "pref_zig")) app.pref_zig.items else app.pref_zls.items;
+        const key = if (eql(u8, name, "pref_zig")) setting_zig else setting_zls;
+        if (text.len == 0) st.remove(key) else st.setString(key, text) catch |e| return log.warn("{s} not kept: {t}", .{ key, e });
+        st.save() catch |e| log.warn("the studio's settings not saved: {t}", .{e});
+    } else if (eql(u8, name, "pref_zig_project")) {
+        const p = if (app.project) |*p| p else return;
+        p.setZig(app.pref_zig_project.items) catch |e| log.warn("the project's Zig not saved: {t}", .{e});
+    }
+    app.zig_owed = true;
+}
+
+/// The Zig chosen: the project's, else the studio's.
+fn zigChoice(app: *const App) toolchain.Choice {
+    return .{
+        .project = if (app.project) |p| p.manifest.zig else null,
+        .global = if (app.settings) |st| st.getString(setting_zig) else null,
+    };
+}
+
+/// The open project's `minimum_zig_version`, if it names one.
+fn projectMinimum(app: *const App, io: std.Io) ?std.SemanticVersion {
+    const p = app.project orelse return null;
+    var dir = std.Io.Dir.cwd().openDir(io, p.path, .{}) catch return null;
+    defer dir.close(io);
+    const bytes = dir.readFileAlloc(io, "build.zig.zon", app.gpa, .limited(64 * 1024)) catch return null;
+    defer app.gpa.free(bytes);
+    return toolchain.minimumOf(app.gpa, bytes);
+}
+
+/// The Zig probe started when owed, then polled; frames asked while it
+/// waits on `zig version`.
+fn lookForZig(app: *App, f: *zui.Ui.Frame) !void {
+    const s = f.sources orelse return;
+    const io = f.io orelse return;
+    app.sources = s;
+    if (app.zig_owed) {
+        app.zig_owed = false;
+        try app.zig.start(s, io, app.zigChoice(), app.places, app.projectMinimum(io));
+    }
+    // The real clock, not the frame's: a stepped one (headless) would
+    // run past the limit before the program had a chance to answer.
+    const now = std.Io.Clock.awake.now(io).toMilliseconds();
+    if (app.zig.poll(s, io, now, f.exits)) |ms| f.redrawIn(@intCast(@max(1, ms)));
+}
+
+/// What the Zig found is, in words (the frame's arena).
+fn zigWords(app: *const App, f: *zui.Ui.Frame) []const u8 {
+    const r = app.zig.result orelse return "Looking for Zig…";
+    var out: std.Io.Writer.Allocating = .init(f.arena);
+    r.say(&out.writer) catch return "";
+    return out.written();
 }
 
 /// New Project's messages.
@@ -236,7 +333,9 @@ pub fn openProject(app: *App, gpa: std.mem.Allocator, io: std.Io, path: []const 
     if (p.state.value.layout.items.len > 0) app.layout = w.DockLayout.parse(p.state.value.layout.items, &panels) catch initial_layout;
     const sel = p.state.value.selected;
     app.doc.select(if (sel) |k| (if (k < app.doc.len) @intCast(k) else null) else null);
+    try set(gpa, &app.pref_zig_project, p.manifest.zig orelse "");
     app.project = p;
+    app.zig_owed = true;
 }
 
 fn finiteOr(v: f32, default: f32) f32 {
@@ -249,6 +348,8 @@ pub fn closeProject(app: *App) void {
     app.keep(p) catch |e| log.warn("the studio's state for the project not kept: {t}", .{e});
     p.close();
     app.project = null;
+    app.pref_zig_project.clearRetainingCapacity();
+    app.zig_owed = true;
 }
 
 /// The studio as it is, into `p`'s state.
@@ -270,6 +371,7 @@ fn keep(app: *const App, p: *Project) !void {
 pub fn build(app: *App, f: *zui.Ui.Frame) !void {
     f.title = "zui Studio";
     try app.tookFolder(f);
+    try app.lookForZig(f);
     try zui.builder.render(f, app, screen);
 }
 
@@ -283,7 +385,7 @@ fn screen(app: *const App, ui: *Ui) void {
     _ = ui.root().mount(.{
         ui.menuBar(&.{
             .{ .label = "File", .items = &.{ .{ .action = &acts[15] }, .{ .action = &acts[0] }, .{ .action = &acts[1] }, .{ .action = &acts[2] } } },
-            .{ .label = "Edit", .items = &.{ .{ .action = &acts[3] }, .{ .action = &acts[4] } } },
+            .{ .label = "Edit", .items = &.{ .{ .action = &acts[3] }, .{ .action = &acts[4] }, .{ .label = "", .separator = true }, .{ .action = &acts[16] } } },
             .{ .label = "View", .items = &.{ .{ .action = &acts[5] }, .{ .action = &acts[6] }, .{ .action = &acts[7] } } },
             .{ .label = "Help", .items = &.{.{ .action = &acts[8] }} },
         }).set(.label, "Menu").set(.width, .grow).set(.height, row_h),
@@ -299,7 +401,34 @@ fn screen(app: *const App, ui: *Ui) void {
             .release_notes = "The first frame: docked panels, a canvas, layers and properties.",
         }, .about_open),
         newProjectDialog(app, ui),
+        ui.preferencesDialog(&pref_pages, .prefs_open, .prefs).mount(.{zigPage(app, ui)}),
     });
+}
+
+const pref_pages = [_]w.PreferencesPage{
+    .{ .name = "zig", .title = "Zig", .rows = &.{
+        .{ .title = "Zig", .subtitle = "The toolchain projects are built with" },
+        .{ .title = "Zig for All Projects" },
+        .{ .title = "Zig for This Project" },
+        .{ .title = "ZLS" },
+    } },
+};
+
+/// Preferences › Zig: the Zig found and its version, the paths chosen.
+fn zigPage(app: *const App, ui: *Ui) Ui.Node {
+    const words = zigWords(app, ui.f);
+    const project = if (app.project != null)
+        ui.entryRow("Zig for This Project", .pref_zig_project).set(.subtitle, "Wins over the one for all projects; kept in zui.zon").on(.change, .{ .action = "pref_zig_project" }).node()
+    else
+        ui.actionRow("Zig for This Project").set(.subtitle, "Open a project to choose its own").node();
+    return ui.column().set(.gap, .lg).set(.width, .grow).mount(.{
+        ui.preferencesGroup("Toolchain").set(.width, .grow).mount(.{
+            ui.actionRow("Zig").set(.subtitle, words),
+            ui.entryRow("Zig for All Projects", .pref_zig).set(.subtitle, "A path; empty: the one found").on(.change, .{ .action = "pref_zig" }),
+            project,
+            ui.entryRow("ZLS", .pref_zls).set(.subtitle, "The language server's path, for editors").on(.change, .{ .action = "pref_zls" }),
+        }),
+    }).node();
 }
 
 /// File › New Project: a name, an id from it (editable), a folder.

@@ -141,6 +141,35 @@ pub fn shownView(p: *Project) !*View {
     return &s.open.items[s.shown];
 }
 
+/// Writes the manifest, as it now is, to `zui.zon`: a temporary file in
+/// the project's folder renamed over it (a link there replaced, never
+/// followed), so a failure leaves the file as it was.
+pub fn saveManifest(p: *Project) !void {
+    var out: std.Io.Writer.Allocating = .init(p.gpa);
+    defer out.deinit();
+    try p.manifest.write(&out.writer);
+    try writeAtomic(p.io, p.path, "zui.zon", out.written());
+}
+
+/// `bytes` into `dir`/`name` atomically (temporary file, sync, rename).
+pub fn writeAtomic(io: std.Io, dir_path: []const u8, name: []const u8, bytes: []const u8) !void {
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+    var file = try dir.createFileAtomic(io, name, .{ .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, bytes);
+    try file.file.sync(io);
+    try file.replace(io);
+}
+
+/// Sets the project's own Zig (`.zig`; empty: none) and saves the manifest.
+pub fn setZig(p: *Project, path: []const u8) !void {
+    const old = p.manifest.zig;
+    p.manifest.zig = if (path.len == 0) null else try p.manifest.arena.allocator().dupe(u8, path);
+    errdefer p.manifest.zig = old;
+    try p.saveManifest();
+}
+
 /// Replaces the stored layout text with `text`.
 pub fn setLayout(p: *Project, text: []const u8) !void {
     p.state.value.layout.clearRetainingCapacity();
@@ -163,6 +192,24 @@ const manifest_text =
 pub fn testProject(t: *std.testing.TmpDir, buf: []u8) ![]const u8 {
     try t.dir.writeFile(testing.io, .{ .sub_path = "zui.zon", .data = manifest_text });
     return std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}", .{t.sub_path});
+}
+
+test "the project's own Zig is written to its manifest, which reads it back" {
+    var t = testing.tmpDir(.{});
+    defer t.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try testProject(&t, &buf);
+    {
+        var p = try open(testing.allocator, testing.io, path, null);
+        defer p.close();
+        try p.setZig("/opt/zig/zig");
+    }
+    var p = try open(testing.allocator, testing.io, path, null);
+    defer p.close();
+    try testing.expectEqualStrings("/opt/zig/zig", p.manifest.zig.?);
+    try p.setZig("");
+    var b2: [512]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try t.dir.readFile(testing.io, "zui.zon", &b2), ".zig") == null);
 }
 
 test "the state comes back as it was left" {

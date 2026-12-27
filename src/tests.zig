@@ -8,6 +8,7 @@ const zui = @import("zui");
 const App = @import("App.zig");
 const Project = @import("project/Project.zig");
 const starter = @import("project/starter.zig");
+const toolchain = @import("project/toolchain.zig");
 
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -345,4 +346,101 @@ test "New Project says which files stayed when what was moved in can't be taken 
     try s.run();
     _ = try s.find(.{ .role = .label, .label_contains = "couldn't be taken back out" });
     try testing.expect(s.app.project == null);
+}
+
+/// Frames until `done(app)`, a real moment between them (a child
+/// process answering).
+fn settleUntil(s: *Studio, comptime done: fn (*App) bool) !void {
+    for (0..300) |_| {
+        _ = try s.window();
+        try s.run();
+        if (done(&s.app)) return;
+        std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+    }
+    return error.TimedOut;
+}
+
+fn zigKnown(app: *App) bool {
+    return !app.zig.busy();
+}
+
+/// Preferences › Zig, shown.
+fn openPreferences(s: *Studio) !void {
+    try s.run();
+    zui.testing.press(try s.window(), .comma, .{ .ctrl = true });
+    try s.run();
+    _ = try s.find(.{ .role = .dialog, .label = "Preferences" });
+}
+
+/// A studio whose settings are in `t`, Zig looked for on `path` only.
+fn studioIn(t: *testing.TmpDir, path: []const u8) !Studio {
+    var s: Studio = .init();
+    var b: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&b, ".zig-cache/tmp/{s}/config", .{t.sub_path});
+    try s.app.useSettings(try zui.Settings.load(gpa, testing.io, dir, "settings.conf"));
+    s.app.places = .{ .path = path };
+    s.ui.reduced_motion = true;
+    return s;
+}
+
+test "Preferences › Zig: the Zig found and its version, accessible; a path chosen for all projects wins and is kept" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try toolchain.fakeZig(&t, "bin/zig", "echo 0.17.0");
+    try toolchain.fakeZig(&t, "old/zig", "echo 0.16.0");
+    var b: [2][128]u8 = undefined;
+    const bin = try std.fmt.bufPrint(&b[0], ".zig-cache/tmp/{s}/bin", .{t.sub_path});
+    var s = try studioIn(&t, bin);
+    defer s.deinit();
+    try openPreferences(&s);
+    try settleUntil(&s, zigKnown);
+    _ = try s.find(.{ .label_contains = "Zig 0.17.0 at" });
+    var audit = try zui.testing.audit(gpa, .fromUi(&s.ui, s.win.?.bitmap()));
+    defer audit.deinit();
+    // ponytail: zui v0.15.0's preferences dialog itself: its Close after
+    // the search in Tab order, its pages list measured against its own
+    // selection fill (z-ui gaps, reported); the Zig page's rows pass.
+    try audit.expectAccessible(.{ .exempt = &.{ .{ .rule = .focus_order, .label = "Close" }, .{ .rule = .contrast, .label = "Pages" } } });
+    // Another path typed for all projects: looked at instead, kept.
+    const old = try std.fmt.bufPrint(&b[1], ".zig-cache/tmp/{s}/old/zig", .{t.sub_path});
+    try typeInto(&s, "Zig for All Projects", old);
+    try settleUntil(&s, zigKnown);
+    _ = try s.find(.{ .label_contains = "is Zig 0.16.0; zui needs 0.17." });
+    try testing.expect(s.app.zig.usable() == null);
+    var again = try zui.Settings.load(gpa, testing.io, s.app.settings.?.dir, "settings.conf");
+    defer again.deinit();
+    try testing.expectEqualStrings(old, again.getString(App.setting_zig).?);
+}
+
+test "the project's own Zig wins over the studio's, kept in its manifest" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try toolchain.fakeZig(&t, "bin/zig", "echo 0.16.0");
+    try toolchain.fakeZig(&t, "mine/zig", "echo 0.17.0");
+    var b: [3][128]u8 = undefined;
+    const bin = try std.fmt.bufPrint(&b[0], ".zig-cache/tmp/{s}/bin", .{t.sub_path});
+    var s = try studioIn(&t, bin);
+    defer s.deinit();
+    defer s.app.closeProject();
+    const path = try Project.testProject(&t, &b[1]);
+    try s.app.openProject(gpa, testing.io, path, null);
+    try openPreferences(&s);
+    try settleUntil(&s, zigKnown);
+    try testing.expect(s.app.zig.usable() == null);
+    const mine = try std.fmt.bufPrint(&b[2], ".zig-cache/tmp/{s}/mine/zig", .{t.sub_path});
+    try typeInto(&s, "Zig for This Project", mine);
+    try settleUntil(&s, zigKnown);
+    try testing.expect(std.mem.endsWith(u8, s.app.zig.usable().?, "mine/zig"));
+    var zb: [512]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try t.dir.readFile(testing.io, "zui.zon", &zb), "mine/zig") != null);
+}
+
+test "no Zig anywhere is said in words" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var s = try studioIn(&t, "");
+    defer s.deinit();
+    try openPreferences(&s);
+    try settleUntil(&s, zigKnown);
+    _ = try s.find(.{ .label_contains = "No Zig found on PATH" });
 }

@@ -116,6 +116,7 @@ Read and written by `src/project/Manifest.zig` (`Manifest.load`, `write`):
 | `.url_schemes` | strings | none | reverse DNS schemes (zui's `validScheme`), at most 16 |
 | `.packages` | `.{ .dep, .module }`s | none | `dep` as `build.zig.zon` names it; `module` a Zig identifier, each once, not `zui` or `project` (the generated build file's own); at most 256 |
 | `.plugins` | `.{ .dep, .step, .from }`s | none | `dep` as `build.zig.zon` names it, `step` a Zig identifier, `from` a path; at most 64 |
+| `.zig` | string | none (the studio's choice) | the Zig this project builds with, overriding the studio's (Preferences › Zig): a program's path, 1 to 1024 bytes of UTF-8 without control characters |
 
 A path is inside the project: 1 to 1024 bytes, relative, `/` between folders, no `..` part, no `\`, `:` or NUL. A
 dependency's name is 1 to 255 printable ASCII bytes, no space, `"` or `\`. The file is at most 64 KiB, and so is what
@@ -194,6 +195,17 @@ studio's `zig build test` writes a starter and builds and tests it offline as th
 - Build: `zig build` in the project folder; Run: `zig build run`; through `Sources.spawn`, never blocking the
   frame; output streamed into a Build panel; `file:line:col: error:` lines clickable (opening the screen or source).
 - Uses the Zig chosen in the toolchain settings (studio#37), checked to be 0.17.
+
+### The Zig toolchain
+
+`src/project/toolchain.zig`. The Zig used is the project's `.zig` if it names one, else the path chosen for all
+projects (`zig.path` in the studio's `zui.Settings`, `settings.conf` in its config folder; `zls.path` beside it,
+kept for editors), else the first usable one found on `PATH`, then in `~/.local/bin`, `~/zig*` (newest name first),
+`~/.zvm/bin`, `/usr/local/bin`, `/opt/zig*`. Each is checked by running `zig version` through `Sources.spawn`, polled
+each frame (never waited on), stopped after 3 seconds: usable when it prints 0.17.x no older than the project's
+`minimum_zig_version`. Preferences › Zig (Ctrl+,) shows it and its version, or what's wrong in words: none found,
+not there, not a program, a failed run, no version, not a version, another version, older than the project asks,
+no answer. Changing a path looks again at once.
 
 ### Plugins (seam now, editor plugins later)
 
