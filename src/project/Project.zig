@@ -234,14 +234,19 @@ pub fn removePackage(p: *Project, name: []const u8) !void {
     };
     defer if (zon) |z| p.gpa.free(z);
     if (zon) |z| if (!packages.readable(z)) return error.Unreadable;
-    const without = if (zon) |z| try packages.withoutDependency(p.gpa, z, name) else null;
-    defer if (without) |w| p.gpa.free(w);
+    const without_dep = if (zon) |z| try packages.withoutDependency(p.gpa, z, name) else null;
+    defer if (without_dep) |w| p.gpa.free(w);
     const new = try packages.withoutPackage(p.gpa, text, name);
     defer if (new) |n| p.gpa.free(n);
     // Both read and checked before either is written; the second failing
     // puts the first back.
     var m: ?Manifest = if (new) |n| try Manifest.load(p.gpa, n, null) else null;
     errdefer if (m) |*mm| mm.deinit();
+    // Another entry still on that dependency: build.zig.zon keeps it.
+    const still = if (m) |mm| for (mm.packages) |pk| {
+        if (std.mem.eql(u8, pk.dep, name)) break true;
+    } else false else false;
+    const without = if (still) null else without_dep;
     if (new) |n| try writeAtomic(p.io, p.path, "zui.zon", n);
     if (without) |w| writeZon(p.io, p.path, w) catch |e| {
         if (new != null) writeAtomic(p.io, p.path, "zui.zon", text) catch |e2| log.warn("zui.zon not put back: {t}", .{e2});
@@ -548,4 +553,21 @@ test "a package removal whose build.zig.zon can't be written leaves both files a
     test_fail_build_zon = false;
     try p.removePackage("greet");
     try testing.expectEqual(@as(usize, 0), p.manifest.packages.len);
+}
+
+test "a package removed keeps its dependency while another entry still uses it" {
+    var t = testing.tmpDir(.{});
+    defer t.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try testProject(&t, &buf);
+    const named = ".{ .format = 1, .id = \"org.example.notes\", .name = \"Notes\", .windows = .{ .main = .{ .screen = \"screens/main.zon\" } }, .packages = .{ .{ .dep = \"greet\", .module = \"greet\" }, .{ .dep = \"greet\", .module = \"greet2\" } } }\n";
+    try t.dir.writeFile(testing.io, .{ .sub_path = "zui.zon", .data = named });
+    const zon = ".{ .name = .notes, .dependencies = .{ .greet = .{ .path = \"g\" } } }\n";
+    try t.dir.writeFile(testing.io, .{ .sub_path = "build.zig.zon", .data = zon });
+    var p = try open(testing.allocator, testing.io, path, null);
+    defer p.close();
+    try p.removePackage("greet");
+    try testing.expectEqual(@as(usize, 1), p.manifest.packages.len);
+    var b2: [512]u8 = undefined;
+    try testing.expectEqualStrings(zon, try t.dir.readFile(testing.io, "build.zig.zon", &b2));
 }
