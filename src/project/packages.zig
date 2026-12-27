@@ -187,6 +187,9 @@ pub fn withPackage(gpa: std.mem.Allocator, text: []const u8, name: []const u8) !
         if (p.tree.tokenTag(brace) != .l_brace) return error.Invalid;
         const at = p.tree.tokenStart(brace) + 1;
         const close = p.tree.tokenStart(p.tree.lastToken(v));
+        // What's between the braces (a comment) kept, after the entry.
+        if (std.mem.trim(u8, text[at..close], " \t\r\n").len > 0)
+            return std.mem.concat(gpa, u8, &.{ text[0..at], e, ",", text[at..] });
         return std.mem.concat(gpa, u8, &.{ text[0..at], e, text[close..] });
     }
     const root = p.tree.rootDecls()[0];
@@ -537,4 +540,13 @@ test "a package taken out keeps the comments of those beside it" {
         \\}
         \\
     , last);
+}
+
+test "a package added to an empty list keeps what's between its braces" {
+    const text = ".{ .format = 1, .packages = .{ // keep this note\n    } }";
+    const out = try withPackage(testing.allocator, text, "greet");
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "// keep this note") != null);
+    try testing.expect(std.mem.indexOf(u8, out, ".{ .dep = \"greet\", .module = \"greet\" }") != null);
+    try testing.expect(readable(out));
 }
