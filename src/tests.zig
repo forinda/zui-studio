@@ -16,14 +16,15 @@ const height = 800;
 /// A Ui and the app it runs.
 const Studio = struct {
     ui: zui.Ui,
-    app: App = .{},
+    app: App,
     win: ?zui.headless.Window = null,
 
     fn init() Studio {
-        return .{ .ui = zui.Ui.init(gpa) };
+        return .{ .ui = zui.Ui.init(gpa), .app = App.init(gpa) catch @panic("out of memory") };
     }
 
     fn deinit(s: *Studio) void {
+        s.app.deinit();
         if (s.win) |*w| w.close();
         s.ui.deinit();
     }
@@ -209,4 +210,77 @@ test "a project's state with values out of range opens at the defaults' bounds" 
     try testing.expectEqual([2]f32{ 48, 5 }, s.app.pan);
     try testing.expectEqual(null, s.app.doc.selected);
     _ = try s.find(.{ .role = .tab_panel, .label = "Layers" });
+}
+
+/// File › New Project, its dialog shown.
+fn openNewProject(s: *Studio) !void {
+    try s.run();
+    zui.testing.click(try s.window(), try s.find(.{ .role = .menuitem, .label = "File" }));
+    try s.run();
+    zui.testing.click(try s.window(), try s.find(.{ .role = .menuitem, .label = "New Project…" }));
+    try s.run();
+    _ = try s.find(.{ .role = .dialog, .label = "New Project" });
+}
+
+/// Types `text` into the field labelled `label`.
+fn typeInto(s: *Studio, label: []const u8, text: []const u8) !void {
+    const w = try s.window();
+    zui.testing.click(w, try s.find(.{ .role = .text_input, .label = label }));
+    zui.testing.typeText(w, text);
+    try s.run();
+}
+
+test "New Project: the id follows the name until edited, a bad id said in words, accessible" {
+    var s: Studio = .init();
+    defer s.deinit();
+    s.ui.reduced_motion = true;
+    try openNewProject(&s);
+    try typeInto(&s, "Name", "My Notes");
+    try testing.expectEqualStrings("org.example.mynotes", (try s.find(.{ .role = .text_input, .label = "App ID" })).value);
+    var audit = try zui.testing.audit(gpa, .fromUi(&s.ui, s.win.?.bitmap()));
+    defer audit.deinit();
+    try audit.expectAccessible(.{});
+    // Edited, the id no longer follows; a bad one refused on Create.
+    const w = try s.window();
+    zui.testing.click(w, try s.find(.{ .role = .text_input, .label = "App ID" }));
+    zui.testing.press(w, .a, .{ .ctrl = true });
+    zui.testing.typeText(w, "notes");
+    try s.run();
+    try typeInto(&s, "Name", " Two");
+    try testing.expectEqualStrings("notes", (try s.find(.{ .role = .text_input, .label = "App ID" })).value);
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Create" }));
+    try s.run();
+    _ = try s.find(.{ .role = .alert, .label_contains = "reverse DNS" });
+    _ = try s.find(.{ .role = .alert, .label_contains = "Choose a folder" });
+    try testing.expect(s.app.project == null);
+}
+
+test "New Project writes the starter and opens it; a folder that isn't empty only once chosen again" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try t.dir.createDirPath(testing.io, "mine");
+    try t.dir.writeFile(testing.io, .{ .sub_path = "mine/notes.txt", .data = "mine" });
+    var buf: [128]u8 = undefined;
+    const folder = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/mine", .{t.sub_path});
+
+    var s: Studio = .init();
+    defer s.deinit();
+    s.ui.reduced_motion = true;
+    try openNewProject(&s);
+    try typeInto(&s, "Name", "Notes");
+    try typeInto(&s, "Folder", folder);
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Create" }));
+    try s.run();
+    _ = try s.find(.{ .role = .label, .label_contains = "isn't empty" });
+    try testing.expect(s.app.project == null);
+    try testing.expectError(error.FileNotFound, t.dir.statFile(testing.io, "mine/zui.zon", .{}));
+    // Chosen again, knowing so: written beside, opened, the dialog gone.
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Create" }));
+    try s.run();
+    try testing.expect(s.app.project != null);
+    try testing.expectEqualStrings("org.example.notes", s.app.project.?.manifest.id);
+    try testing.expect(!s.app.new_open);
+    var b2: [16]u8 = undefined;
+    try testing.expectEqualStrings("mine", try t.dir.readFile(testing.io, "mine/notes.txt", &b2));
+    _ = try t.dir.statFile(testing.io, "mine/build/zui_project.zig", .{});
 }

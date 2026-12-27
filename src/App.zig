@@ -11,6 +11,7 @@ const Document = @import("Document.zig");
 const canvas = @import("canvas.zig");
 const Project = @import("project/Project.zig");
 const Manifest = @import("project/Manifest.zig");
+const starter = @import("project/starter.zig");
 const log = std.log.scoped(.studio);
 
 const App = @This();
@@ -21,6 +22,7 @@ const Rect = zui.DrawList.Rect;
 /// What a press on the canvas does.
 pub const Tool = enum { move, frame, rectangle, ellipse, text, hand };
 
+gpa: std.mem.Allocator,
 doc: Document = .sample(),
 tool: Tool = .move,
 /// Canvas zoom: 1 is 100 %.
@@ -34,6 +36,55 @@ about_open: bool = false,
 drag: canvas.Drag = .{},
 /// The project open, if any: its manifest and the studio's state for it.
 project: ?Project = null,
+/// New Project's dialog: shown, its form, the id the name last gave (the
+/// id follows the name until the person edits it), what it says, the
+/// folder chosen again knowing it isn't empty, the folder dialog asked.
+new_open: bool = false,
+new_form: NewForm,
+new_auto_id: std.ArrayList(u8) = .empty,
+new_note: std.ArrayList(u8) = .empty,
+new_confirmed: std.ArrayList(u8) = .empty,
+new_choosing: ?u32 = null,
+
+/// New Project's fields.
+pub const NewFields = struct {
+    name: std.ArrayList(u8) = .empty,
+    id: std.ArrayList(u8) = .empty,
+    folder: std.ArrayList(u8) = .empty,
+};
+const NewForm = zui.Form(NewFields);
+const Rule = zui.validate.Rule;
+const new_rules = [_]NewForm.PathRules{
+    NewForm.rule("name", &.{
+        Rule.required.say("Give the app a name."),
+        Rule.custom(.{ .check = nameOk }, "A name is up to 255 bytes, with no control characters."),
+    }),
+    NewForm.rule("id", &.{
+        Rule.required.say("Give the app an id, as org.example.notes."),
+        Rule.custom(.{ .check = idOk }, "An app id is reverse DNS: two or more parts joined by dots, each of letters, digits, _ or -, none starting with a digit, as org.example.notes."),
+    }),
+    NewForm.rule("folder", &.{Rule.required.say("Choose a folder for the project.")}),
+};
+
+fn nameOk(_: ?*const anyopaque, v: []const u8) bool {
+    return starter.validName(v);
+}
+
+fn idOk(_: ?*const anyopaque, v: []const u8) bool {
+    return Manifest.validAppId(v);
+}
+
+/// The studio's state, its project closed.
+pub fn init(gpa: std.mem.Allocator) !App {
+    return .{ .gpa = gpa, .new_form = try .init(gpa, .{}, .{ .rules = &new_rules, .show = .blur }) };
+}
+
+pub fn deinit(app: *App) void {
+    app.closeProject();
+    app.new_form.deinit();
+    for ([_]*std.ArrayList(u8){ &app.new_auto_id, &app.new_note, &app.new_confirmed }) |l| l.deinit(app.gpa);
+    app.* = undefined;
+}
 
 /// The panels, by index in the dock layout.
 pub const panels = [_]w.DockPanel{
@@ -67,15 +118,16 @@ fn actions(app: *const App, f: *zui.Ui.Frame) ![]zui.Action {
         .{ .name = "tool_ellipse", .label = "Ellipse", .shortcut = .{ .key = .o }, .checked = app.tool == .ellipse },
         .{ .name = "tool_text", .label = "Text", .shortcut = .{ .key = .t }, .checked = app.tool == .text },
         .{ .name = "tool_hand", .label = "Hand", .shortcut = .{ .key = .h }, .checked = app.tool == .hand },
+        .{ .name = "new_project", .label = "New Project…", .shortcut = .{ .key = .n, .mods = .{ .ctrl = true, .shift = true } } },
     });
 }
 
 pub const min_zoom = 0.1;
 pub const max_zoom = 8;
 
-pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) void {
-    _ = f;
+pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) !void {
     const name = msg.action;
+    if (std.mem.startsWith(u8, name, "new_")) return app.newProject(f, name);
     const eql = std.mem.eql;
     if (eql(u8, name, "new")) app.doc = .{};
     if (eql(u8, name, "zoom_in")) app.zoom = @min(max_zoom, app.zoom * 1.25);
@@ -88,6 +140,78 @@ pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) void {
     if (std.mem.startsWith(u8, name, "tool_")) {
         if (std.meta.stringToEnum(Tool, name["tool_".len..])) |t| app.tool = t;
     }
+}
+
+/// New Project's messages.
+fn newProject(app: *App, f: *zui.Ui.Frame, name: []const u8) !void {
+    const eql = std.mem.eql;
+    const v = &app.new_form.values;
+    if (eql(u8, name, "new_project")) {
+        try app.new_form.reset(.{});
+        for ([_]*std.ArrayList(u8){ &app.new_auto_id, &app.new_note, &app.new_confirmed }) |l| l.clearRetainingCapacity();
+        app.new_open = true;
+    } else if (eql(u8, name, "new_name")) {
+        // The id follows the name while it is the one the name gave.
+        if (eql(u8, v.id.items, app.new_auto_id.items)) {
+            var buf: [starter.max_id]u8 = undefined;
+            const id = starter.idFromName(&buf, v.name.items);
+            try set(app.new_form.gpa, &v.id, id);
+            try set(app.gpa, &app.new_auto_id, id);
+        }
+    } else if (eql(u8, name, "new_choose")) {
+        app.new_choosing = f.chooseFile(.folder, .{ .title = "A Folder for the Project", .accept_label = "_Choose" }) catch |e| blk: {
+            try app.say("No folder dialog here ({t}): type the folder's path.", .{e});
+            break :blk null;
+        };
+    } else if (eql(u8, name, "new_cancel")) {
+        app.new_open = false;
+    } else if (eql(u8, name, "new_create")) {
+        try app.createProject(f);
+    }
+}
+
+fn set(gpa: std.mem.Allocator, l: *std.ArrayList(u8), text: []const u8) !void {
+    l.clearRetainingCapacity();
+    try l.appendSlice(gpa, text);
+}
+
+/// What New Project says, in words.
+fn say(app: *App, comptime fmt: []const u8, args: anytype) !void {
+    app.new_note.clearRetainingCapacity();
+    try app.new_note.print(app.gpa, fmt, args);
+}
+
+/// Create: the form checked, the starter written (a folder that isn't
+/// empty only once chosen again), the project opened.
+fn createProject(app: *App, f: *zui.Ui.Frame) !void {
+    if (!try app.new_form.submit(f)) return;
+    defer app.new_form.finish();
+    const v = &app.new_form.values;
+    const path = v.folder.items;
+    const io = f.io orelse return app.say("The project can't be written from here.", .{});
+    const existing: starter.Existing = if (std.mem.eql(u8, path, app.new_confirmed.items)) .add_beside else .refuse;
+    starter.create(app.gpa, io, path, .{ .name = v.name.items, .id = v.id.items }, existing) catch |e| return switch (e) {
+        error.NotEmpty => {
+            try set(app.gpa, &app.new_confirmed, path);
+            try app.say("“{s}” isn't empty. Press Create again to add the project beside what's there: nothing in it is written over.", .{path});
+        },
+        error.WouldOverwrite => app.say("“{s}” already holds files a project has (zui.zon, build.zig, src…): choose another folder.", .{path}),
+        error.AccessDenied, error.PermissionDenied => app.say("zui Studio may not write in “{s}”.", .{path}),
+        error.NoSpaceLeft => app.say("The disk is full: nothing was written.", .{}),
+        error.OutOfMemory => e,
+        else => app.say("The project couldn't be written ({t}): nothing was left behind.", .{e}),
+    };
+    app.openProject(app.gpa, io, path, null) catch |e| return app.say("The project was written but doesn't open ({t}).", .{e});
+    app.new_open = false;
+}
+
+/// A folder the folder dialog chose, into the form.
+fn tookFolder(app: *App, f: *zui.Ui.Frame) !void {
+    const id = app.new_choosing orelse return;
+    for (f.chosen) |c| if (c.id == id) {
+        app.new_choosing = null;
+        if (c.result == .chosen and c.paths.len > 0) try set(app.new_form.gpa, &app.new_form.values.folder, c.paths[0]);
+    };
 }
 
 /// Opens the project in folder `path` (closing the one open), the
@@ -138,6 +262,7 @@ fn keep(app: *const App, p: *Project) !void {
 /// Draws a frame of the window.
 pub fn build(app: *App, f: *zui.Ui.Frame) !void {
     f.title = "zui Studio";
+    try app.tookFolder(f);
     try zui.builder.render(f, app, screen);
 }
 
@@ -150,7 +275,7 @@ fn screen(app: *const App, ui: *Ui) void {
     for (acts[9..15], &tools) |*a, *t| t.* = .{ .action = a };
     _ = ui.root().mount(.{
         ui.menuBar(&.{
-            .{ .label = "File", .items = &.{ .{ .action = &acts[0] }, .{ .action = &acts[1] }, .{ .action = &acts[2] } } },
+            .{ .label = "File", .items = &.{ .{ .action = &acts[15] }, .{ .action = &acts[0] }, .{ .action = &acts[1] }, .{ .action = &acts[2] } } },
             .{ .label = "Edit", .items = &.{ .{ .action = &acts[3] }, .{ .action = &acts[4] } } },
             .{ .label = "View", .items = &.{ .{ .action = &acts[5] }, .{ .action = &acts[6] }, .{ .action = &acts[7] } } },
             .{ .label = "Help", .items = &.{.{ .action = &acts[8] }} },
@@ -166,7 +291,28 @@ fn screen(app: *const App, ui: *Ui) void {
             .license = "MIT",
             .release_notes = "The first frame: docked panels, a canvas, layers and properties.",
         }, .about_open),
+        newProjectDialog(app, ui),
     });
+}
+
+/// File › New Project: a name, an id from it (editable), a folder.
+fn newProjectDialog(app: *const App, ui: *Ui) Ui.Node {
+    const note = if (app.new_note.items.len > 0) ui.label(app.new_note.items).set(.wrap, true).set(.width, .grow).node() else ui.column().node();
+    return ui.dialog("New Project", .new_open).set(.width, .fixed(440)).on(.close, .{ .action = "new_cancel" }).mount(.{
+        ui.column().set(.padding, .all(.lg)).set(.gap, .md).set(.width, .grow).mount(.{
+            ui.formField(.new_form, "name", .{}, "Name").set(.width, .grow).on(.change, .{ .action = "new_name" }),
+            ui.formField(.new_form, "id", .{}, "App ID").set(.hint, "Reverse DNS, as org.example.notes").set(.width, .grow),
+            ui.row().set(.gap, .sm).set(.width, .grow).set(.cross_align, .end).mount(.{
+                ui.formField(.new_form, "folder", .{}, "Folder").set(.width, .grow),
+                ui.button("Choose…").on(.click, .{ .action = "new_choose" }),
+            }),
+            note,
+            ui.row().set(.gap, .sm).set(.width, .grow).set(.main_align, .end).mount(.{
+                ui.button("Cancel").on(.click, .{ .action = "new_cancel" }),
+                ui.button("Create").set(.variant, .filled).on(.click, .{ .action = "new_create" }),
+            }),
+        }),
+    }).node();
 }
 
 /// Panel `i` of `panels`.

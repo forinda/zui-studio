@@ -163,6 +163,20 @@ a person would build it, offline (`zig build install test --system <the studio's
 first frame headless; `testdata/bad_screen` must fail with the screen file named. `zig build project -- regenerate
 <dir>` writes a project's file (the testdata's are committed, and a test checks they are what the studio writes).
 
+### New Project
+
+File › New Project… (Ctrl+Shift+N) asks a name, an app id (`org.example.` and the name's letters and digits,
+following the name until edited) and the project's folder (typed, or the folder chooser portal's), checked by
+`zui.Form` rules (the id by zui's app id rule, said in words). `src/project/starter.zig` writes the starter: `zui.zon`,
+a short `build.zig` calling `zui_project.add`, `build.zig.zon` (zui at the studio's own version, read from the
+studio's `build.zig.zon`; a package name and fingerprint made from the name), `build/zui_project.zig`, `src/main.zig`
+(`project.run`, and a test drawing the first frame headless), `src/App.zig` (`Msg`, `update`, `icons`),
+`screens/main.zon` (a title and a button), `styles/app.zon`, `assets/.gitkeep`, `icons/.gitkeep` and a `.gitignore`
+(`zig-out/`, `.zig-cache/`, `zig-pkg/`, `.zui-studio/`). It is written into a temporary folder beside the project's,
+then renamed into place: a failure leaves nothing. A folder that isn't empty is refused; Create pressed again for the
+same folder adds the starter beside what's there, refused if any of its top-level entries is already there. The
+studio's `zig build test` writes a starter and builds and tests it offline as the test project is.
+
 ### Packages
 
 - **Add Package** (a dialog: a URL or git URL, a name): runs `zig fetch --save=<name> <url>` with the project's Zig
@@ -200,6 +214,5 @@ state is the defaults and never written; the check is made again before the save
 
 ## Open details (decided when built)
 
-- How the starter `App.zig` looks (a message union and an `update`, as zui's builder examples).
 - The Build panel's look; error-line parsing beyond `file:line:col: error:`.
 - Whether Add Package can also take a local path (`.path` dependencies).

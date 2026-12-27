@@ -1,7 +1,8 @@
 //! The studio's project operations on the command line, for its build's
 //! tests and for refreshing `testdata/`: `regenerate <dir>` writes a
 //! project's `build/zui_project.zig` from its `zui.zon` (when it
-//! differs).
+//! differs); `new <dir> <name> <id>` writes New Project's starter as
+//! `<dir>`.
 //!
 //!     zig build project -- regenerate testdata/project
 
@@ -28,6 +29,13 @@ pub fn main(init: std.process.Init) !u8 {
         try err.print("{s}: {t}\n", .{ args[2], outcome });
         return 0;
     }
-    try err.writeAll("usage: project regenerate <dir>\n");
+    if (args.len == 5 and std.mem.eql(u8, args[1], "new")) {
+        studio.starter.create(gpa, io, args[2], .{ .name = args[3], .id = args[4] }, .refuse) catch |e| {
+            try err.print("{s}: {t}\n", .{ args[2], e });
+            return 1;
+        };
+        return 0;
+    }
+    try err.writeAll("usage: project regenerate <dir> | project new <dir> <name> <id>\n");
     return 2;
 }

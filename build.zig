@@ -20,6 +20,8 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "zui", .module = zui }},
         }),
     });
+    // The studio's own build.zig.zon: the zui New Project's starter uses.
+    exe.root_module.addAnonymousImport("studio.zon", .{ .root_source_file = b.path("build.zig.zon") });
     b.installArtifact(exe);
     // The notices for what zui compiles into the app, shipped with it.
     b.installDirectory(.{ .source_dir = zui_dep.namedLazyPath("licenses"), .install_dir = .prefix, .install_subdir = "share/licenses/zui-studio" });
@@ -37,6 +39,11 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run the tests");
     test_step.dependOn(&run_tests.step);
 
+    const studio = b.createModule(.{
+        .root_source_file = b.path("src/project/project.zig"),
+        .imports = &.{.{ .name = "zui", .module = zui }},
+    });
+    studio.addAnonymousImport("studio.zon", .{ .root_source_file = b.path("build.zig.zon") });
     // The studio's project operations on the command line
     // (`zig build project -- regenerate testdata/project`).
     const tool = b.addExecutable(.{
@@ -44,10 +51,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/project.zig"),
             .target = b.graph.host,
-            .imports = &.{.{ .name = "studio", .module = b.createModule(.{
-                .root_source_file = b.path("src/project/project.zig"),
-                .imports = &.{.{ .name = "zui", .module = zui }},
-            }) }},
+            .imports = &.{.{ .name = "studio", .module = studio }},
         }),
     });
     const run_tool = b.addRunArtifact(tool);
@@ -73,4 +77,16 @@ pub fn build(b: *std.Build) void {
     bad.expectExitCode(1);
     bad.addCheck(.{ .expect_stderr_match = "screens/main.zon:3:" });
     test_step.dependOn(&bad.step);
+    // New Project's starter, written by the studio's code, builds and its
+    // first frame's test passes.
+    const new = b.addRunArtifact(tool);
+    new.addArg("new");
+    const starter_dir = new.addOutputDirectoryArg("My Notes");
+    new.addArgs(&.{ "My Notes", "org.example.mynotes" });
+    const starter = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "install", "test", "--system" });
+    starter.addDirectoryArg(b.graph.cwdRelativePath(pkg_dir));
+    starter.setCwd(starter_dir);
+    starter.has_side_effects = true;
+    starter.expectExitCode(0);
+    test_step.dependOn(&starter.step);
 }
