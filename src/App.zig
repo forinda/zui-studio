@@ -257,9 +257,20 @@ fn startJob(app: *App, f: *zui.Ui.Frame, kind: build_run.Kind) !void {
         return;
     }
     const p = app.project orelse return;
-    const zig = app.zig.usable() orelse return;
     const s = f.sources orelse return;
     const io = f.io orelse return;
+    if (app.zig.usable() == null) return;
+    var pin: toolchain.Pin = undefined;
+    const zig = app.zig.usableVerified(io, &pin) orelse {
+        // Not the program allowed any more: not run, asked about again.
+        app.build_output.clearRetainingCapacity();
+        app.bringForward(build_panel);
+        try app.buildNote("“{s}” changed since it was allowed, so it wasn't run.", .{app.zig.usable().?});
+        app.zig_session_record.clearRetainingCapacity();
+        app.zig_owed = true;
+        f.redrawIn(1);
+        return;
+    };
     app.build_output.clearRetainingCapacity();
     app.bringForward(build_panel);
     var dir = std.Io.Dir.cwd().openDir(io, p.path, .{}) catch |e| return app.buildNote("The project's folder doesn't open ({t}).", .{e});

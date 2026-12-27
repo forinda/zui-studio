@@ -706,3 +706,35 @@ test "the Build panel: Build in the project's folder, Zig's errors listed, Run a
         std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
     } else return error.StillRunning;
 }
+
+test "Build checks the allowed Zig again just before it runs: changed, not run, asked about again" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    const body =
+        \\if [ "$1" = version ]; then echo 0.17.0; exit 0; fi
+        \\touch "$(dirname "$0")/ran"; exit 0
+    ;
+    try toolchain.fakeZig(&t, "tools/zig", body);
+    var b: [2][128]u8 = undefined;
+    var whole: [std.fs.max_path_bytes]u8 = undefined;
+    const tool = whole[0..try t.dir.realPathFile(testing.io, "tools/zig", &whole)];
+    var s = try studioIn(&t, "");
+    defer s.deinit();
+    defer s.app.closeProject();
+    try projectAsking(&s, &t, &b[1], "proj", tool);
+    _ = &b[0];
+    try settleUntil(&s, zigKnown);
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Allow" }));
+    try settleUntil(&s, zigKnown);
+    try testing.expect(s.app.zig.usable() != null);
+    // Swapped after it was checked.
+    try toolchain.fakeZig(&t, "tools/zig", body ++ " # swapped");
+    zui.testing.click(try s.window(), try s.find(.{ .role = .button, .label = "Build" }));
+    try s.run();
+    try s.run();
+    try testing.expectError(error.FileNotFound, t.dir.statFile(testing.io, "tools/ran", .{}));
+    try testing.expect(s.app.job == null);
+    try testing.expect(std.mem.indexOf(u8, s.app.build_output.items, "changed since it was allowed") != null);
+    try settleUntil(&s, zigKnown);
+    try testing.expect(s.app.zig_ask);
+}

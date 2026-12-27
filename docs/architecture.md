@@ -212,7 +212,7 @@ person allows it. Opening a project naming one asks "Use This Project's Zig?" (A
 after a no, the Zig for all projects or the one found is used. A yes is kept in the studio's own settings (never in
 the project), under a key made from the project's canonical folder and the exact `.zig` value, together with the
 program's real path and a SHA-256 of its contents; either changing asks again, and both are checked again just before
-each run. A program inside the project's folder (a clone can change it) is allowed for the session only, never kept.
+each run (the probe's and every Build and Run, which spawn the checked real path, never the link: `Probe.usableVerified`). A program inside the project's folder (a clone can change it) is allowed for the session only, never kept.
 Preferences' paths take effect only on Apply: nothing typed on the way is looked at, run or allowed; a project path
 applied is the person's yes, given only once it is written to the manifest. A relative value is made whole from the
 project's folder before it is looked at or run; a bare name (`zig`) is never looked up on `PATH` nor run.
@@ -227,7 +227,7 @@ Run (F5) and Stop (Shift+F5), also in the Run menu, disabled with a reason until
 Build and Run regenerate `build/zui_project.zig` first, then run `zig build` or `zig build run` with the chosen Zig in
 the project's folder (`build_run.Job`). zui's `Sources.spawn` has no working directory or process group, so the job
 is `/bin/sh -c 'cd -- "$1" && exec setsid "$@"'`: its first line names its pid, which is its process group's, and Stop
-kills the whole group (a run's own children too). Output from stdout and stderr is kept to 1 MiB, the rest cut; Zig's
+kills the whole group (a run's own children too). Output from stdout and stderr is kept to 1 MiB, the rest cut, and read at most 64 KiB from each a poll (the final read after the exit too), so output that never stops can't hold the frame's thread; Zig's
 `path:line:col: error:` lines are listed above it as buttons opening the file with the desktop's app (the line is
 lost: a source view comes later). A Build or Run while one is going asks "Stop the Running Build?" first. A failed
 build brings the panel forward. Closing the project stops what it started.

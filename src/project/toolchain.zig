@@ -328,6 +328,18 @@ pub const Probe = struct {
     }
 
     /// The usable Zig's path, if one was found.
+    /// The usable Zig to run, checked again now: a pinned one's real
+    /// path (never a link that may have moved) only while it is still
+    /// the program allowed; `buf` holds it. Null: don't run it.
+    /// Everything that runs Zig asks this first.
+    pub fn usableVerified(p: *const Probe, io: std.Io, buf: *Pin) ?[]const u8 {
+        const path = p.usable() orelse return null;
+        const want = if (p.pin) |*w| w else return path;
+        buf.* = pinOf(io, path) orelse return null;
+        if (!buf.eql(want)) return null;
+        return buf.real();
+    }
+
     pub fn usable(p: *const Probe) ?[]const u8 {
         const r = p.result orelse return null;
         return if (r.ok()) r.path else null;
@@ -354,14 +366,20 @@ pub const Probe = struct {
                     p.met(.{ .path = path, .problem = .not_found });
                     continue;
                 }
+                var now: Pin = undefined;
+                var run: []const u8 = path;
                 if (p.pin) |*want| {
-                    const now = pinOf(io, path);
-                    if (now == null or !now.?.eql(want)) {
+                    now = pinOf(io, path) orelse {
+                        p.met(.{ .path = path, .problem = .changed });
+                        continue;
+                    };
+                    if (!now.eql(want)) {
                         p.met(.{ .path = path, .problem = .changed });
                         continue;
                     }
+                    run = now.real();
                 }
-                p.proc = s.spawn(io, &.{ path, "version" }, .{ .stdin = .ignore, .stderr = .ignore }) catch |e| {
+                p.proc = s.spawn(io, &.{ run, "version" }, .{ .stdin = .ignore, .stderr = .ignore }) catch |e| {
                     log.info("{s} didn't start: {t}", .{ path, e });
                     p.met(.{ .path = path, .problem = .not_executable });
                     continue;

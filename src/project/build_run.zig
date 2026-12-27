@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const zui = @import("zui");
+const toolchain = @import("toolchain.zig");
 const Sources = zui.Sources;
 const linux = std.os.linux;
 const log = std.log.scoped(.build);
@@ -29,6 +30,11 @@ pub const Kind = enum {
 pub const max_output = 1024 * 1024;
 /// The most errors listed.
 pub const max_diagnostics = 64;
+
+/// The most read from each of stdout and stderr in one poll, so output
+/// that never stops can't hold the frame's thread; the rest is read in
+/// later polls.
+pub const max_read_per_poll = 64 * 1024;
 
 /// The line the job's shell writes first: its pid (the group's).
 const pid_marker = "zui-studio-pid ";
@@ -86,6 +92,7 @@ pub const Job = struct {
         const proc = j.proc orelse return false;
         var changed = j.read(gpa, s, proc, out);
         for (exits) |e| if (e.process == proc) {
+            // Bounded too: what's still in the pipes past it is left out.
             _ = j.read(gpa, s, proc, out);
             s.kill(proc);
             j.proc = null;
@@ -101,9 +108,11 @@ pub const Job = struct {
         var buf: [4096]u8 = undefined;
         for ([_]i32{ ps.stdout, ps.stderr }) |fd| {
             if (fd < 0) continue;
-            while (true) {
-                const n = std.posix.read(fd, &buf) catch break;
+            var taken: usize = 0;
+            while (taken < max_read_per_poll) {
+                const n = std.posix.read(fd, buf[0..@min(buf.len, max_read_per_poll - taken)]) catch break;
                 if (n == 0) break;
+                taken += n;
                 got = true;
                 var bytes: []const u8 = buf[0..n];
                 if (fd == ps.stdout and j.pid == null) bytes = j.takeHead(bytes);
@@ -246,7 +255,6 @@ fn settle(j: *Job, s: *Sources, out: *std.ArrayList(u8)) !void {
 }
 
 test "a build in the project's folder: its output as it comes, its exit status; Stop ends what it started" {
-    const toolchain = @import("toolchain.zig");
     var t = testing.tmpDir(.{ .iterate = true });
     defer t.cleanup();
     try toolchain.fakeZig(&t, "zig",
@@ -296,4 +304,35 @@ test "a build in the project's folder: its output as it comes, its exit status; 
         if (linux.errno(linux.kill(child.?, @fromBackingInt(@intCast(0)))) == .SRCH) break;
         std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
     } else return error.ChildLeft;
+}
+
+test "a Zig that never stops printing: each poll reads a bounded amount, then Stop ends it" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try toolchain.fakeZig(&t, "zig", "exec yes 'src/a.zig:1:1: error: spam'");
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    var b: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&b, ".zig-cache/tmp/{s}", .{t.sub_path});
+    var whole: [std.fs.max_path_bytes]u8 = undefined;
+    const zig = whole[0..try t.dir.realPathFile(testing.io, "zig", &whole)];
+    var j = try Job.start(&s, testing.io, .build, zig, dir);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var polls: usize = 0;
+    while (polls < 40) : (polls += 1) {
+        const before = out.items.len;
+        _ = j.poll(testing.allocator, &s, &.{}, &out);
+        try testing.expect(out.items.len - before <= 2 * max_read_per_poll + 64);
+        std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
+    }
+    try testing.expect(j.running());
+    const pid = j.pid.?;
+    j.stop(&s);
+    try testing.expect(!j.running());
+    for (0..200) |_| {
+        _ = s.tick(0);
+        if (linux.kill(pid, @fromBackingInt(@intCast(0))) != 0) break;
+        std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+    } else return error.StillRunning;
 }
