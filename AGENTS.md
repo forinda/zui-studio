@@ -33,6 +33,7 @@ Run both checks before calling work done. Tests never open a window: they drive
 | `src/Document.zig` | the document model, plain data, no UI: nodes (kind, name, rect, fill, parent), add, select, hit test, move, layer order |
 | `src/tests.zig` | headless tests: panels, selection, Properties, drags, tools, accessibility audit, golden |
 | `testdata/` | goldens (`studio.png`) |
+| `docs/architecture.md` | the architecture of a zui Studio project: the layout on disk, the `zui.zon` manifest, the generated `build/zui_project.zig` and `project` module, packages through `zig fetch`, Build and Run, build-time and (later) editor plugins |
 | `docs/research.md` | what a desktop design tool needs, from Figma, Penpot, Lunacy, Godot's project manager, Zed and VS Code, and what zui offers for it; the epics filed from it |
 | `.claude/` | agents, the `story` skill and hooks (below) |
 
