@@ -236,10 +236,12 @@ pub const DocChange = struct {
     before: Document,
     after: Document,
 
+    /// Does (or redoes) the change: the document after.
     pub fn apply(c: *const DocChange, app: *App) !void {
         app.doc = c.after;
     }
 
+    /// Undoes the change: the document before.
     pub fn revert(c: *const DocChange, app: *App) !void {
         app.doc = c.before;
     }

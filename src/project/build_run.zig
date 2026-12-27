@@ -20,6 +20,7 @@ pub const Kind = enum {
     /// `zig fetch --save=<name> <url>`: a package added.
     fetch,
 
+    /// What it is, in words, as a sentence starts.
     pub fn words(k: Kind) []const u8 {
         return switch (k) {
             .build => "Build",
@@ -100,6 +101,7 @@ pub const Job = struct {
         return .{ .kind = kind, .proc = try s.spawn(io, argv, .{ .stdin = .ignore, .stdout = .pipe, .stderr = .pipe }) };
     }
 
+    /// Whether it still runs (not ended, not stopped).
     pub fn running(j: *const Job) bool {
         return j.proc != null;
     }

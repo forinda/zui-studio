@@ -109,6 +109,7 @@ pub fn candidates(gpa: Allocator, io: std.Io, places: Places) error{OutOfMemory}
     return out;
 }
 
+/// Frees `candidates`' list and its paths.
 pub fn freeAll(gpa: Allocator, l: *std.ArrayList([]u8)) void {
     for (l.items) |p| gpa.free(p);
     l.deinit(gpa);
@@ -341,8 +342,10 @@ pub const Probe = struct {
     /// allowed): checked just before it runs.
     pin: ?Pin = null,
 
+    /// How long `zig version` may take before it is stopped.
     pub const default_limit_ms = 3000;
 
+    /// A probe that has looked at nothing yet.
     pub fn init(gpa: Allocator) Probe {
         return .{ .gpa = gpa };
     }
@@ -380,6 +383,7 @@ pub const Probe = struct {
         p.proc = null;
     }
 
+    /// Stops a `zig version` still running (through `s`) and frees what it kept.
     pub fn deinit(p: *Probe, s: ?*Sources) void {
         p.stop(s);
         freeAll(p.gpa, &p.queue);
@@ -408,6 +412,7 @@ pub const Probe = struct {
         return buf.execPath();
     }
 
+    /// The usable Zig's path, if one was found (not checked again: `usableVerified` before running it).
     pub fn usable(p: *const Probe) ?[]const u8 {
         const r = p.result orelse return null;
         return if (r.ok()) r.path else null;

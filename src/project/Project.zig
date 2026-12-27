@@ -291,6 +291,7 @@ pub fn setLayout(p: *Project, text: []const u8) !void {
 
 const testing = std.testing;
 
+/// Test-only: the manifest `testProject` writes.
 pub const manifest_text =
     \\.{
     \\    .format = 1,
