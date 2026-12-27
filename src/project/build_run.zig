@@ -48,13 +48,14 @@ const pid_marker = "zui-studio-pid ";
 // the app `zig build run` started too.
 // ponytail: `cd` and a process group through `sh` and util-linux's
 // `setsid`; zui's `SpawnOptions` gaining `cwd` and a process group (z-ui
-// gap) replaces it. Without `setsid`, Stop ends only Zig.
+// gap) replaces it. Without `setsid` nothing runs (Stop couldn't end
+// what it starts): said, exit status 127.
 const script =
     \\cd -- "$1" || exit 127
     \\shift
+    \\command -v setsid >/dev/null 2>&1 || { echo "zui-studio: setsid wasn't found on PATH (util-linux), so nothing was run: Stop couldn't end what it starts." >&2; exit 127; }
     \\printf 'zui-studio-pid %s\n' "$$"
-    \\if command -v setsid >/dev/null 2>&1; then exec setsid "$@"; fi
-    \\exec "$@"
+    \\exec setsid "$@"
 ;
 
 /// One build or run.
@@ -360,4 +361,27 @@ test "a Zig that never stops printing: each poll reads a bounded amount, then St
         if (linux.kill(pid, @fromBackingInt(@intCast(0))) != 0) break;
         std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
     } else return error.StillRunning;
+}
+
+test "without setsid nothing runs: Stop couldn't end what it started, so it says why instead" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try toolchain.fakeZig(&t, "zig", "echo ran > ran");
+    try t.dir.createDirPath(testing.io, "empty");
+    var whole: [std.fs.max_path_bytes]u8 = undefined;
+    const zig = whole[0..try t.dir.realPathFile(testing.io, "zig", &whole)];
+    var b: [2][128]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&b[0], ".zig-cache/tmp/{s}", .{t.sub_path});
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("PATH", try std.fmt.bufPrint(&b[1], ".zig-cache/tmp/{s}/empty", .{t.sub_path}));
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    var j: Job = .{ .kind = .build, .proc = try s.spawn(testing.io, &.{ "/bin/sh", "-c", script, "sh", dir, zig, "build" }, .{ .stdin = .ignore, .stdout = .pipe, .stderr = .pipe, .environ = &env }) };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try settle(&j, &s, &out);
+    try testing.expectEqual(Sources.Status{ .exited = 127 }, j.status.?);
+    try testing.expect(std.mem.indexOf(u8, out.items, "setsid") != null);
+    try testing.expectError(error.FileNotFound, t.dir.statFile(testing.io, "ran", .{}));
 }
