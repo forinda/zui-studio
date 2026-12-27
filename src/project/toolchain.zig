@@ -202,15 +202,79 @@ pub const Pin = struct {
     real_buf: [std.fs.max_path_bytes]u8 = undefined,
     real_len: usize = 0,
     sha: [32]u8 = undefined,
+    /// `pinOpen`'s: the file hashed, still open (inherited by children),
+    /// and `/proc/self/fd/<fd>`, the path that runs that very file.
+    fd: i32 = -1,
+    exec_buf: [32]u8 = undefined,
+    exec_len: usize = 0,
 
+    /// The file the path led to, made whole.
     pub fn real(p: *const Pin) []const u8 {
         return p.real_buf[0..p.real_len];
     }
 
+    /// The same file (by its path) with the same contents.
     pub fn eql(a: *const Pin, b: *const Pin) bool {
         return std.mem.eql(u8, a.real(), b.real()) and std.mem.eql(u8, &a.sha, &b.sha);
     }
+
+    /// What to run: the file that was hashed, whatever its path holds
+    /// now (`pinOpen`'s), else its path.
+    pub fn execPath(p: *const Pin) []const u8 {
+        return if (p.fd >= 0) p.exec_buf[0..p.exec_len] else p.real();
+    }
+
+    /// Lets go of `pinOpen`'s file (once what runs it has started).
+    pub fn close(p: *Pin) void {
+        if (p.fd >= 0) _ = std.os.linux.close(p.fd);
+        p.fd = -1;
+    }
 };
+
+/// `pinOf`, its file kept open to be run as the very file hashed
+/// (`execPath`: a rename over its path after the check doesn't change
+/// what runs); `close` it once started.
+// ponytail: the fd is open without close-on-exec so the job's shell can
+// exec it; a writer of the file itself (not its folder) can still change
+// it in place between the hash and the exec.
+pub fn pinOpen(io: std.Io, path: []const u8) ?Pin {
+    _ = io;
+    const linux = std.os.linux;
+    var pin: Pin = .{};
+    var zb: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (path.len >= zb.len) return null;
+    @memcpy(zb[0..path.len], path);
+    zb[path.len] = 0;
+    const rc = linux.open(zb[0..path.len :0], .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    pin.fd = @intCast(rc);
+    // Its whole path from the open file (what `pinOf` records).
+    var pb: [32]u8 = undefined;
+    const proc = std.fmt.bufPrintSentinel(&pb, "/proc/self/fd/{d}", .{pin.fd}, 0) catch unreachable;
+    const n = linux.readlink(proc, &pin.real_buf, pin.real_buf.len);
+    if (linux.errno(n) != .SUCCESS or n >= pin.real_buf.len) {
+        pin.close();
+        return null;
+    }
+    pin.real_len = n;
+    @memcpy(pin.exec_buf[0..proc.len], proc);
+    pin.exec_len = proc.len;
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [64 * 1024]u8 = undefined;
+    var off: u64 = 0;
+    while (true) {
+        const r = linux.pread(pin.fd, &buf, buf.len, @intCast(off));
+        if (linux.errno(r) != .SUCCESS) {
+            pin.close();
+            return null;
+        }
+        if (r == 0) break;
+        h.update(buf[0..r]);
+        off += r;
+    }
+    h.final(&pin.sha);
+    return pin;
+}
 
 /// The program at `path` pinned: the file it leads to, its contents
 /// hashed; null when it doesn't read.
@@ -327,17 +391,21 @@ pub const Probe = struct {
         return p.result == null;
     }
 
-    /// The usable Zig's path, if one was found.
-    /// The usable Zig to run, checked again now: a pinned one's real
-    /// path (never a link that may have moved) only while it is still
-    /// the program allowed; `buf` holds it. Null: don't run it.
+    /// The usable Zig to run, checked again now: a pinned one as the very
+    /// file checked (`Pin.execPath`, never a path that may have changed)
+    /// only while it is still the program allowed; `buf` holds it, `close`d
+    /// once what runs it started. Null: don't run it.
     /// Everything that runs Zig asks this first.
     pub fn usableVerified(p: *const Probe, io: std.Io, buf: *Pin) ?[]const u8 {
+        buf.* = .{};
         const path = p.usable() orelse return null;
         const want = if (p.pin) |*w| w else return path;
-        buf.* = pinOf(io, path) orelse return null;
-        if (!buf.eql(want)) return null;
-        return buf.real();
+        buf.* = pinOpen(io, path) orelse return null;
+        if (!buf.eql(want)) {
+            buf.close();
+            return null;
+        }
+        return buf.execPath();
     }
 
     pub fn usable(p: *const Probe) ?[]const u8 {

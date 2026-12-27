@@ -389,6 +389,8 @@ fn startJob(app: *App, f: *zui.Ui.Frame, kind: build_run.Kind) !void {
         f.redrawIn(1);
         return;
     };
+    // The file checked, held open until the job has started.
+    defer pin.close();
     app.build_output.clearRetainingCapacity();
     app.bringForward(build_panel);
     var dir = std.Io.Dir.cwd().openDir(io, p.path, .{}) catch |e| return app.buildNote("The project's folder doesn't open ({t}).", .{e});
@@ -624,6 +626,7 @@ fn addPackage(app: *App, f: *zui.Ui.Frame) !void {
     if (packages.refusal(&p.manifest, zon, name) orelse packages.urlRefusal(url)) |why| return app.pkg_status.appendSlice(app.gpa, why);
     var pin: toolchain.Pin = undefined;
     const zig = app.zig.usableVerified(io, &pin) orelse return app.pkg_status.appendSlice(app.gpa, "The Zig chosen changed since it was allowed, so it wasn't run.");
+    defer pin.close();
     const save = try std.fmt.allocPrint(f.arena, "--save={s}", .{name});
     app.build_output.clearRetainingCapacity();
     app.job = build_run.Job.startWith(s, io, .fetch, zig, p.path, &.{ "fetch", save, url }) catch |e| return app.pkg_status.print(app.gpa, "zig fetch couldn't start ({t}).", .{e});

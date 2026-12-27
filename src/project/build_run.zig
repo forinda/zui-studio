@@ -433,3 +433,25 @@ test "what a job left running in its group when it exited is ended with it" {
         std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
     } else return error.ChildLeft;
 }
+
+test "a pinned Zig runs as the file that was checked, even when another is renamed over its path after" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try toolchain.fakeZig(&t, "zig", "echo checked");
+    try toolchain.fakeZig(&t, "other", "echo swapped");
+    var whole: [std.fs.max_path_bytes]u8 = undefined;
+    const zig = whole[0..try t.dir.realPathFile(testing.io, "zig", &whole)];
+    var pin = toolchain.pinOpen(testing.io, zig).?;
+    defer pin.close();
+    try t.dir.rename("other", t.dir, "zig", testing.io);
+    var b: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&b, ".zig-cache/tmp/{s}", .{t.sub_path});
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var j = try Job.start(&s, testing.io, .build, pin.execPath(), dir);
+    pin.close();
+    try settle(&j, &s, &out);
+    try testing.expect(std.mem.indexOf(u8, out.items, "checked") != null);
+}
