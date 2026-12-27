@@ -33,6 +33,8 @@ Run both checks before calling work done. Tests never open a window: they drive
 | `src/Document.zig` | the document model, plain data, no UI: nodes (kind, name, rect, fill, parent), add, select, hit test, move, layer order |
 | `src/tests.zig` | headless tests: panels, selection, Properties, drags, tools, accessibility audit, golden |
 | `testdata/` | goldens (`studio.png`) |
+| `docs/research.md` | what a desktop design tool needs, from Figma, Penpot, Lunacy, Godot's project manager, Zed and VS Code, and what zui offers for it; the epics filed from it |
+| `.claude/` | agents, the `story` skill and hooks (below) |
 
 ## Rules
 
@@ -42,3 +44,27 @@ Run both checks before calling work done. Tests never open a window: they drive
 - **Explain as you go.** Every file starts with a `//!` header; public declarations get `///` docs.
 - **Keep it small.** Deliberate shortcuts get a `ponytail:` comment naming the limit and the upgrade path.
 - **Commits:** conventional commits with a scope (`feat(canvas):`, `fix(layers):`). No AI attribution in commits, PRs, issues or files.
+
+## Work tracking
+
+Epics (label `epic`) hold stories (label `story`) as sub-issues; every story belongs to one milestone (`studio
+v0.1.0`: usable for one-window designs: projects, splash, docks, assets, save and load, undo; `studio v0.2.0`: the
+rest). A story's body says what and why, a "Done when" list (tests included) and "Depends on" (other stories,
+z-ui issues). Something zui lacks is a story on forinda/z-ui ("Found planning zui Studio (forinda/zui-studio#N)"),
+linked from the studio story.
+
+Stories are built in batches: one branch, `batch-<name>` from main, in the repo's own folder (no worktrees, no other
+clones); each story a commit (or a few) on it in turn; no PR per story. Once the whole batch is built and the full
+test run passes, one PR batch→main summarizes every story, a `Closes #<N>` line for each.
+
+## Agents
+
+Claude Code setup in `.claude/`:
+
+- **Agents** (`agents/`): `studio-planner` (read-only; plans a story from its issue, decisions for the maintainer
+  first, zui gaps as z-ui stories to file), `studio-builder` (builds a story tests first on the batch branch, left
+  uncommitted for the main session; zui is a package it never edits), `studio-reviewer` (read-only; a design tool's
+  UX, accessibility through `zui.testing.audit`, headless tests and goldens, zui used rather than reinvented).
+- **Skills** (`skills/`): `story` (a story from issue to the batch's PR).
+- **Hooks** (`settings.json`, scripts in `hooks/`): `zig fmt --check` on each edited `.zig` file; for the planner and
+  reviewer (in their frontmatter), `read-only-bash.sh`: Bash commands that only read.
