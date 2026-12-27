@@ -6,6 +6,7 @@
 const std = @import("std");
 const zui = @import("zui");
 const App = @import("App.zig");
+const Project = @import("project/Project.zig");
 
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -153,4 +154,59 @@ test "the Rectangle tool draws a rectangle in the frame, then hands back to Move
     try testing.expectEqual(before, s.app.doc.selected);
     try testing.expectEqual(.move, s.app.tool);
     _ = try s.find(.{ .role = .status, .label = "Rectangle 2  100%" });
+}
+
+test "a project closed and opened again comes back as it was: layout, zoom, scroll, selection" {
+    var t = testing.tmpDir(.{});
+    defer t.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try Project.testProject(&t, &buf);
+    const moved = "(row 1 (stack 0 properties) 4 (stack 0 canvas) 1 (stack 0 layers assets))";
+    {
+        var s: Studio = .init();
+        defer s.deinit();
+        try s.app.openProject(gpa, testing.io, path, null);
+        try s.run();
+        // A layer picked, zoomed in, panned, the panels moved.
+        zui.testing.click(try s.window(), try s.find(.{ .role = .label, .label = "Rectangle 1" }));
+        try s.run();
+        zui.testing.press(try s.window(), .equal, .{ .ctrl = true });
+        try s.run();
+        s.app.pan = .{ 12, 34 };
+        s.app.layout = try zui.widgets.DockLayout.parse(moved, &App.panels);
+        s.app.closeProject();
+        try testing.expect(s.app.project == null);
+    }
+    var s: Studio = .init();
+    defer s.deinit();
+    defer s.app.closeProject();
+    try s.app.openProject(gpa, testing.io, path, null);
+    try s.run();
+    _ = try s.find(.{ .role = .status, .label = "Rectangle 1  125%" });
+    try testing.expectEqual([2]f32{ 12, 34 }, s.app.pan);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try s.app.layout.write(&App.panels, &out.writer);
+    try testing.expectEqualStrings(moved, out.written());
+}
+
+test "a project's state with values out of range opens at the defaults' bounds" {
+    var t = testing.tmpDir(.{});
+    defer t.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try Project.testProject(&t, &buf);
+    try t.dir.createDirPath(testing.io, Project.state_dir);
+    try t.dir.writeFile(testing.io, .{
+        .sub_path = Project.state_dir ++ "/" ++ Project.state_file,
+        .data = "{\"version\": 1, \"value\": {\"layout\": \"(nonsense\", \"open\": [{\"screen\": \"screens/main.zon\", \"zoom\": 1e9, \"pan_x\": \"nan\", \"pan_y\": 5}], \"shown\": 7, \"selected\": 9999}}",
+    });
+    var s: Studio = .init();
+    defer s.deinit();
+    defer s.app.closeProject();
+    try s.app.openProject(gpa, testing.io, path, null);
+    try s.run();
+    try testing.expectEqual(App.max_zoom, s.app.zoom);
+    try testing.expectEqual([2]f32{ 48, 5 }, s.app.pan);
+    try testing.expectEqual(null, s.app.doc.selected);
+    _ = try s.find(.{ .role = .tab_panel, .label = "Layers" });
 }

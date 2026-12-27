@@ -9,6 +9,9 @@ const std = @import("std");
 const zui = @import("zui");
 const Document = @import("Document.zig");
 const canvas = @import("canvas.zig");
+const Project = @import("project/Project.zig");
+const Manifest = @import("project/Manifest.zig");
+const log = std.log.scoped(.studio);
 
 const App = @This();
 const Ui = zui.builder.Ui(App);
@@ -29,6 +32,8 @@ layout: w.DockLayout = initial_layout,
 about_open: bool = false,
 /// A press on the canvas being dragged (`canvas.zig`).
 drag: canvas.Drag = .{},
+/// The project open, if any: its manifest and the studio's state for it.
+project: ?Project = null,
 
 /// The panels, by index in the dock layout.
 pub const panels = [_]w.DockPanel{
@@ -83,6 +88,51 @@ pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) void {
     if (std.mem.startsWith(u8, name, "tool_")) {
         if (std.meta.stringToEnum(Tool, name["tool_".len..])) |t| app.tool = t;
     }
+}
+
+/// Opens the project in folder `path` (closing the one open), the
+/// studio as its state left it: the panels' layout, the shown screen's
+/// zoom and scroll, the selection. Values a state file holds out of range
+/// are brought within it (a layout that doesn't parse: the studio's own).
+pub fn openProject(app: *App, gpa: std.mem.Allocator, io: std.Io, path: []const u8, problem: ?*Manifest.Problem) !void {
+    var p = try Project.open(gpa, io, path, problem);
+    errdefer p.close();
+    const v = try p.shownView();
+    app.closeProject();
+    app.zoom = if (std.math.isNan(v.zoom)) 1 else std.math.clamp(v.zoom, min_zoom, max_zoom);
+    app.pan = .{ finiteOr(v.pan_x, 48), finiteOr(v.pan_y, 48) };
+    app.layout = initial_layout;
+    if (p.state.value.layout.items.len > 0) app.layout = w.DockLayout.parse(p.state.value.layout.items, &panels) catch initial_layout;
+    const sel = p.state.value.selected;
+    app.doc.select(if (sel) |k| (if (k < app.doc.len) @intCast(k) else null) else null);
+    app.project = p;
+}
+
+fn finiteOr(v: f32, default: f32) f32 {
+    return if (std.math.isFinite(v) and @abs(v) <= 1e6) v else default;
+}
+
+/// Closes the project open, if any, keeping the studio's state for it.
+pub fn closeProject(app: *App) void {
+    const p = if (app.project) |*p| p else return;
+    app.keep(p) catch |e| log.warn("the studio's state for the project not kept: {t}", .{e});
+    p.close();
+    app.project = null;
+}
+
+/// The studio as it is, into `p`'s state.
+fn keep(app: *const App, p: *Project) !void {
+    var buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    try app.layout.write(&panels, &out);
+    try p.setLayout(out.buffered());
+    const v = try p.shownView();
+    v.zoom = app.zoom;
+    v.pan_x = app.pan[0];
+    v.pan_y = app.pan[1];
+    p.state.value.selected = if (app.doc.selected) |k| k else null;
+    // Saved as it closes (the clock is the state's own: due at once).
+    p.state.changed(0);
 }
 
 /// Draws a frame of the window.
