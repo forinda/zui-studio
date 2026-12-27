@@ -125,11 +125,19 @@ len: u16 = 0,
 /// The node selected, if any.
 selected: ?u16 = null,
 
-/// Adds a node; its index, or `error.Full`.
+/// Adds a node; its index, or `error.Full`. Its name is kept valid
+/// UTF-8 whoever calls: cut at `max_name` on a character, and at the
+/// first byte that isn't UTF-8.
 pub fn add(d: *Document, kind: Kind, name: []const u8, rect: Rect, fill: Color, parent: ?u16) error{Full}!u16 {
     if (d.len >= max_nodes) return error.Full;
     var n: Node = .{ .kind = kind, .rect = rect, .fill = fill, .parent = parent };
-    const len = @min(name.len, max_name);
+    var len: usize = 0;
+    while (len < name.len) {
+        const step = std.unicode.utf8ByteSequenceLength(name[len]) catch break;
+        if (len + step > @min(name.len, max_name)) break;
+        _ = std.unicode.utf8Decode(name[len..][0..step]) catch break;
+        len += step;
+    }
     @memcpy(n.name_buf[0..len], name[0..len]);
     n.name_len = @intCast(len);
     d.nodes[d.len] = n;
@@ -319,6 +327,7 @@ pub fn paste(d: *Document, gpa: std.mem.Allocator, text: []const u8, x: f32, y: 
         else => return error.NotNodes,
     };
     if (clip.nodes.len == 0) return error.NotNodes;
+    for (clip.nodes) |n| if (!std.unicode.utf8ValidateSlice(n.name)) return error.NotNodes;
     if (d.len >= max_nodes) return error.Full;
     const first = d.len;
     const dx = x - finite(clip.nodes[0].x);
@@ -464,4 +473,35 @@ test "pasted ZON is untrusted: what doesn't read, nests deep or isn't nodes is r
         var g: Document = .{};
         _ = g.paste(testing.allocator, out.written()[0..i], 0, 0) catch {};
     }
+}
+
+test "names are always UTF-8: cut on a character, a paste whose names aren't refused, a design saved and read back the same" {
+    var d: Document = .{};
+    // "é" (2 bytes) straddling byte 32.
+    const name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ "é";
+    const i = try d.add(.text, name, .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .hex(0), null);
+    try testing.expect(std.unicode.utf8ValidateSlice(d.nodes[i].name()));
+    try testing.expectEqualStrings(name[0..31], d.nodes[i].name());
+    // Invalid bytes from any caller: never stored.
+    const j = try d.add(.text, "ok\xffno", .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .hex(0), null);
+    try testing.expect(std.unicode.utf8ValidateSlice(d.nodes[j].name()));
+    try testing.expectError(error.NotNodes, d.paste(testing.allocator, ".{ .nodes = .{ .{ .kind = .text, .name = \"\\xff\", .x = 0, .y = 0, .w = 1, .h = 1, .fill = 0, .parent = null } } }", 0, 0));
+    // Saved and read back: the same names.
+    var t = testing.tmpDir(.{});
+    defer t.cleanup();
+    var pb: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}", .{t.sub_path});
+    const File = @import("zui").Persisted(Stored, .{});
+    {
+        var f = try File.load(testing.allocator, testing.io, dir, "design.json", .{});
+        defer f.deinit();
+        try d.store(testing.allocator, &f.value);
+        try f.save();
+    }
+    var f = try File.load(testing.allocator, testing.io, dir, "design.json", .{});
+    defer f.deinit();
+    try testing.expect(f.problem == null);
+    const back = fromStored(&f.value);
+    try testing.expectEqualStrings(d.nodes[i].name(), back.nodes[i].name());
+    try testing.expectEqualStrings(d.nodes[j].name(), back.nodes[j].name());
 }
