@@ -38,6 +38,8 @@ pub const max_windows = 64;
 pub const max_packages = 256;
 pub const max_plugins = 64;
 pub const max_schemes = 16;
+/// The imports the generated build file gives the app itself.
+pub const reserved_modules = [_][]const u8{ "zui", "project" };
 /// A window's sides, at most, in logical pixels.
 pub const max_side = 16384;
 
@@ -123,6 +125,12 @@ pub fn load(gpa: Allocator, bytes: []const u8, problem: ?*Problem) LoadError!Man
         return s.refuse(s.cx.fail(.root, error.Invalid, "longer than {d} KiB once written: fewer windows or shorter paths", .{max_bytes / 1024}), problem);
     m.arena = s.take();
     return m;
+}
+
+/// `TooLarge` for a file past `max_bytes` not read whole, said in
+/// `problem` as `load` says it.
+pub fn refuseTooLarge(gpa: Allocator, problem: ?*Problem) LoadError {
+    return refuseEarly(gpa, error.TooLarge, "", 0, problem);
 }
 
 /// `err`, found before the file was parsed (at byte `at`; a file too
@@ -393,6 +401,8 @@ const Cx = struct {
         for (v.packages, 0..) |p, i| {
             try cx.dep(p.dep, &.{ .{ .field = "packages" }, .{ .index = i }, .{ .field = "dep" } });
             if (!identifier(p.module)) return cx.failAt(&.{ .{ .field = "packages" }, .{ .index = i }, .{ .field = "module" } }, "a module's name is a Zig identifier", .{});
+            for (reserved_modules) |r| if (std.mem.eql(u8, p.module, r))
+                return cx.failAt(&.{ .{ .field = "packages" }, .{ .index = i }, .{ .field = "module" } }, "\"{s}\" is the studio's own import: name the module otherwise", .{r});
             for (v.packages[0..i]) |q| if (std.mem.eql(u8, q.module, p.module))
                 return cx.failAt(&.{ .{ .field = "packages" }, .{ .index = i } }, "module \"{s}\" imported twice", .{p.module});
         }
@@ -445,9 +455,7 @@ const Cx = struct {
         if (s.len == 0 and !may_be_empty) return cx.failAt(where, "expected some text", .{});
         if (s.len > max_name) return cx.failAt(where, "longer than {d} bytes", .{max_name});
         if (!std.unicode.utf8ValidateSlice(s)) return cx.failAt(where, "not UTF-8", .{});
-        var chars: std.unicode.Utf8Iterator = .{ .bytes = s, .i = 0 };
-        while (chars.nextCodepoint()) |c| if (c < 0x20 or (c >= 0x7f and c <= 0x9f))
-            return cx.failAt(where, "a control character in text", .{});
+        if (!noControls(s)) return cx.failAt(where, "a control character in text", .{});
     }
 
     /// `p` as a path inside the project: relative, `/` between parts,
@@ -464,6 +472,13 @@ const Cx = struct {
         if (!ok) return cx.failAt(at_path, "a dependency's name, as build.zig.zon names it", .{});
     }
 };
+
+/// Whether UTF-8 `s` holds no control character: C0, DEL or C1.
+pub fn noControls(s: []const u8) bool {
+    var chars: std.unicode.Utf8Iterator = .{ .bytes = s, .i = 0 };
+    while (chars.nextCodepoint()) |c| if (c < 0x20 or (c >= 0x7f and c <= 0x9f)) return false;
+    return true;
+}
 
 /// Whether `p` is a path inside the project.
 pub fn insideProject(p: []const u8) bool {
@@ -831,4 +846,9 @@ test "out of memory refusing a window's name is out of memory" {
     s.cx.a = failing.allocator();
     const lit = s.cx.at(&.{.{ .field = "windows" }}).get(&s.cx.zoir).struct_literal;
     try testing.expectEqual(error.OutOfMemory, s.cx.failName(lit.vals.at(0), "x", .{}));
+}
+
+test "the generated root imports' names are no package module's" {
+    try expectRefused(doc("1", good_id, one_window, ".packages = .{ .{ .dep = \"a\", .module = \"zui\" } },\n"), error.Invalid, "\"zui\"");
+    try expectRefused(doc("1", good_id, one_window, ".packages = .{ .{ .dep = \"a\", .module = \"project\" } },\n"), error.Invalid, "\"project\"");
 }

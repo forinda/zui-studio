@@ -114,7 +114,7 @@ Read and written by `src/project/Manifest.zig` (`Manifest.load`, `write`):
 | `.screens`, `.styles`, `.assets`, `.icons` | path | `"screens"`, `"styles/app.zon"`, `"assets"`, `"icons"` | |
 | `.single_instance` | bool | false | |
 | `.url_schemes` | strings | none | reverse DNS schemes (zui's `validScheme`), at most 16 |
-| `.packages` | `.{ .dep, .module }`s | none | `dep` as `build.zig.zon` names it; `module` a Zig identifier, each once; at most 256 |
+| `.packages` | `.{ .dep, .module }`s | none | `dep` as `build.zig.zon` names it; `module` a Zig identifier, each once, not `zui` or `project` (the generated build file's own); at most 256 |
 | `.plugins` | `.{ .dep, .step, .from }`s | none | `dep` as `build.zig.zon` names it, `step` a Zig identifier, `from` a path; at most 64 |
 
 A path is inside the project: 1 to 1024 bytes, relative, `/` between folders, no `..` part, no `\`, `:` or NUL. A
@@ -155,7 +155,7 @@ The `project` module:
 | `assets`, `icons` | the `assetSet` and `iconSet` modules (`App.icons = @import("project").icons` for screens' `.icon`s) |
 | `styles` | the styles file's bytes, or null |
 | `Window`, `windows` | name, title (the app's name when none), size, least size and screen name of each window, the main one first |
-| `Screens(App)` | a struct of `zui.builder.Screen(App)`s, one a screen file (named by its path less the screens folder and `.zon`, other characters `_`: `screens/sign-in.zon` is `sign_in`), checked against `App` when used |
+| `Screens(App)` | a struct of `zui.builder.Screen(App)`s, one a screen file (named by its path less the screens folder and `.zon`, other characters `_`: `screens/sign-in.zon` is `sign_in`; `zui` and `App`, which the struct refers to, are `zui_` and `App_`), checked against `App` when used |
 | `build(App)` | a frame function: the main window's title and screen, `App.slots` filling its slots when it has them |
 | `setUp(ui, &styles)` | the app id, the assets registered, the styles loaded into `ui.styles` |
 | `run(App, init, &app)` | opens the main window at its size and least size and runs the app: the whole of a starter's `main` |
@@ -176,7 +176,9 @@ studio's `build.zig.zon`; a package name and fingerprint made from the name), `b
 `screens/main.zon` (a title and a button), `styles/app.zon`, `assets/.gitkeep`, `icons/.gitkeep` and a `.gitignore`
 (`zig-out/`, `.zig-cache/`, `zig-pkg/`, `.zui-studio/`). It is written into a temporary folder beside the project's,
 then renamed into place: a failure leaves nothing. A folder that isn't empty is refused; Create pressed again for the
-same folder adds the starter beside what's there, refused if any of its top-level entries is already there. The
+same folder adds the starter beside what's there, refused if any of its top-level entries is already there: each
+entry moved in without replacing one made since the check (on Linux `renameat2`'s `RENAME_NOREPLACE`; elsewhere a look
+then a rename for now), those moved before a refusal or failure moved back out. The
 studio's `zig build test` writes a starter and builds and tests it offline as the test project is.
 
 ### Packages
@@ -211,8 +213,9 @@ Read when the project opens, saved when it closes. A missing file is the default
 (`state.json.broken`), the defaults; a newer studio's left alone and never written. Values out of range are brought
 in on opening (zoom to the studio's bounds, a scroll that isn't a number to its default, a selection past the
 document none, a layout that doesn't parse the studio's own). Only `.zui-studio/` is written: deleting it loses
-nothing of the project. A `.zui-studio` that is a link or a file (a cloned project's, say) is never followed: the
-state is the defaults and never written; the check is made again before the save. Recent projects and settings in the config dir come with the splash.
+nothing of the project. A `.zui-studio` that is a link or a file (a cloned project's, say), or a `state.json` in it
+that is a link, is never followed: the state is the defaults and never written; the check is made again before the
+save. Opening the project already open saves the studio's state for it first, so it comes back as shown. Recent projects and settings in the config dir come with the splash.
 
 ## Open details (decided when built)
 

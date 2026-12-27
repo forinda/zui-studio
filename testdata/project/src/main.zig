@@ -5,6 +5,7 @@ const zui = @import("zui");
 const project = @import("project");
 const App = @import("App.zig");
 
+/// Runs the app in its main window.
 pub fn main(init: std.process.Init) !void {
     var app: App = .{};
     try project.run(App, init, &app);

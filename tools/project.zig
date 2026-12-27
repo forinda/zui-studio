@@ -9,6 +9,7 @@
 const std = @import("std");
 const studio = @import("studio");
 
+/// `regenerate <dir>` or `new <dir> <name> <id>`; the exit code.
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const io = init.io;

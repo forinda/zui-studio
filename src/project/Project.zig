@@ -58,7 +58,7 @@ pub fn open(gpa: Allocator, io: std.Io, path: []const u8, problem: ?*Manifest.Pr
     var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
     defer dir.close(io);
     const bytes = dir.readFileAlloc(io, "zui.zon", gpa, .limited(Manifest.max_bytes + 1)) catch |e| switch (e) {
-        error.StreamTooLong => return error.TooLarge,
+        error.StreamTooLong => return Manifest.refuseTooLarge(gpa, problem),
         else => return e,
     };
     defer gpa.free(bytes);
@@ -80,14 +80,18 @@ pub fn open(gpa: Allocator, io: std.Io, path: []const u8, problem: ?*Manifest.Pr
 }
 
 /// Whether the project's `.zui-studio` is missing or a real folder (not
-/// followed: a link to elsewhere, or a file, isn't).
+/// followed: a link to elsewhere, or a file, isn't), and its state file
+/// no link.
 // ponytail: zui's `Persisted` takes a path, not an opened folder, so the
 // check is made before it reads and again before it saves; a swap between
 // the check and the save's open is a window left (z-ui gap: `Persisted`
 // on a `std.Io.Dir`).
 fn stateDirSafe(io: std.Io, dir: std.Io.Dir) bool {
     const st = dir.statFile(io, state_dir, .{ .follow_symlinks = false }) catch |e| return e == error.FileNotFound;
-    return st.kind == .directory;
+    if (st.kind != .directory) return false;
+    // Nor the state file a link (read through it, kept aside as it).
+    const file = dir.statFile(io, state_dir ++ "/" ++ state_file, .{ .follow_symlinks = false }) catch |e| return e == error.FileNotFound;
+    return file.kind != .sym_link;
 }
 
 /// Closes the project, its state saved first when it changed (a failure
@@ -245,6 +249,40 @@ test "a project whose manifest doesn't read isn't opened" {
     defer problem.deinit();
     try testing.expectError(error.TooNew, open(testing.allocator, testing.io, path, &problem));
     try testing.expectError(error.FileNotFound, t.dir.statFile(testing.io, state_dir, .{}));
+}
+
+test "a manifest past the read limit says so when opening" {
+    var t = testing.tmpDir(.{});
+    defer t.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try testProject(&t, &buf);
+    const big = try testing.allocator.alloc(u8, Manifest.max_bytes + 1);
+    defer testing.allocator.free(big);
+    @memset(big, ' ');
+    try t.dir.writeFile(testing.io, .{ .sub_path = "zui.zon", .data = big });
+    var p: Manifest.Problem = .{};
+    defer p.deinit();
+    try testing.expectError(error.TooLarge, open(testing.allocator, testing.io, path, &p));
+    try testing.expectEqual(1, p.diag.errors.len);
+}
+
+test "a state.json that is a link isn't read or written through" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try testProject(&t, &buf);
+    const theirs = "{\"version\": 1, \"value\": {\"shown\": 0, \"open\": [{\"screen\": \"x\", \"zoom\": 3}]}}";
+    try t.dir.writeFile(testing.io, .{ .sub_path = "theirs.json", .data = theirs });
+    try t.dir.createDirPath(testing.io, state_dir);
+    try t.dir.symLink(testing.io, "../theirs.json", state_dir ++ "/" ++ state_file, .{});
+    {
+        var p = try open(testing.allocator, testing.io, path, null);
+        defer p.close();
+        try testing.expect(p.state.read_only);
+        try testing.expectEqual(1, (try p.shownView()).zoom);
+    }
+    var b2: [128]u8 = undefined;
+    try testing.expectEqualStrings(theirs, try t.dir.readFile(testing.io, "theirs.json", &b2));
 }
 
 test "a .zui-studio that is a link or a file is never followed: the defaults, never written" {

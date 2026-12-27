@@ -94,6 +94,12 @@ pub fn screenName(buf: []u8, m: *const Manifest, p: []const u8) []const u8 {
         buf[n] = if (std.ascii.isAlphanumeric(c) or c == '_') c else '_';
         n += 1;
     }
+    // What `Screens` refers to inside itself named apart (a clash with a
+    // `zui_.zon` is `generate`'s `NameClash`).
+    for ([_][]const u8{ "zui", "App" }) |taken| if (std.mem.eql(u8, buf[0..n], taken) and n < buf.len) {
+        buf[n] = '_';
+        n += 1;
+    };
     return buf[0..n];
 }
 
@@ -320,7 +326,7 @@ pub const Outcome = enum { written, unchanged };
 /// A manifest that doesn't read: `Manifest.load`'s error, `problem` said.
 pub fn regenerate(gpa: Allocator, io: std.Io, dir: std.Io.Dir, problem: ?*Manifest.Problem) !Outcome {
     const bytes = dir.readFileAlloc(io, "zui.zon", gpa, .limited(Manifest.max_bytes + 1)) catch |e| switch (e) {
-        error.StreamTooLong => return error.TooLarge,
+        error.StreamTooLong => return Manifest.refuseTooLarge(gpa, problem),
         else => return e,
     };
     defer gpa.free(bytes);
@@ -408,6 +414,28 @@ test "a screen's name" {
     try testing.expectEqualStrings("sub_page", screenName(&buf, &m, "screens/sub/page.zon"));
     try testing.expectEqualStrings("other_x", screenName(&buf, &m, "other/x.zon"));
     try testing.expectEqualStrings("_2fa", screenName(&buf, &m, "screens/2fa.zon"));
+}
+
+test "a screen named as what Screens refers to is named apart" {
+    var m = try Manifest.load(testing.allocator, ".{ .format = 1, .id = \"org.a.b\", .name = \"N\", .windows = .{ .main = .{ .screen = \"screens/main.zon\" } } }", null);
+    defer m.deinit();
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("zui_", screenName(&buf, &m, "screens/zui.zon"));
+    try testing.expectEqualStrings("App_", screenName(&buf, &m, "screens/App.zon"));
+    try testing.expectEqualStrings("main", screenName(&buf, &m, "screens/main.zon"));
+}
+
+test "a manifest past the read limit says so" {
+    var t = testing.tmpDir(.{});
+    defer t.cleanup();
+    const big = try testing.allocator.alloc(u8, Manifest.max_bytes + 1);
+    defer testing.allocator.free(big);
+    @memset(big, ' ');
+    try t.dir.writeFile(testing.io, .{ .sub_path = "zui.zon", .data = big });
+    var p: Manifest.Problem = .{};
+    defer p.deinit();
+    try testing.expectError(error.TooLarge, regenerate(testing.allocator, testing.io, t.dir, &p));
+    try testing.expectEqual(1, p.diag.errors.len);
 }
 
 test "regenerate writes the file once, again only when the folders change, and nothing of the person's" {

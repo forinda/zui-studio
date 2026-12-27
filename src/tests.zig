@@ -191,6 +191,22 @@ test "a project closed and opened again comes back as it was: layout, zoom, scro
     try testing.expectEqualStrings(moved, out.written());
 }
 
+test "the project open, opened again, keeps what the studio shows now" {
+    var t = testing.tmpDir(.{});
+    defer t.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try Project.testProject(&t, &buf);
+    var s: Studio = .init();
+    defer s.deinit();
+    defer s.app.closeProject();
+    try s.app.openProject(gpa, testing.io, path, null);
+    s.app.zoom = 2;
+    s.app.pan = .{ 7, 8 };
+    try s.app.openProject(gpa, testing.io, path, null);
+    try testing.expectEqual(2, s.app.zoom);
+    try testing.expectEqual([2]f32{ 7, 8 }, s.app.pan);
+}
+
 test "a project's state with values out of range opens at the defaults' bounds" {
     var t = testing.tmpDir(.{});
     defer t.cleanup();

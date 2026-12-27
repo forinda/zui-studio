@@ -14,6 +14,7 @@
 //! over. No UI.
 
 const std = @import("std");
+const log = std.log.scoped(.project);
 const Manifest = @import("Manifest.zig");
 const build_file = @import("build_file.zig");
 const Allocator = std.mem.Allocator;
@@ -117,9 +118,7 @@ pub const Error = error{
 /// Whether `name` is an app's name: 1 to `Manifest.max_name` bytes of
 /// UTF-8, no control characters.
 pub fn validName(name: []const u8) bool {
-    if (name.len == 0 or name.len > Manifest.max_name or !std.unicode.utf8ValidateSlice(name)) return false;
-    for (name) |c| if (c < 0x20 or c == 0x7f) return false;
-    return true;
+    return name.len > 0 and name.len <= Manifest.max_name and std.unicode.utf8ValidateSlice(name) and Manifest.noControls(name);
 }
 
 /// The starter's files for `opts`, in `arena`'s memory; `random` makes
@@ -182,6 +181,7 @@ pub fn files(arena: Allocator, opts: Options, random: u32) (Error || error{OutOf
         \\const std = @import("std");
         \\const zui_project = @import("build/zui_project.zig");
         \\
+        \\/// The app, `zig build run`, and its tests, `zig build test`.
         \\pub fn build(b: *std.Build) void {{
         \\    const target = b.standardTargetOptions(.{{}});
         \\    const optimize = b.standardOptimizeOption(.{{}});
@@ -213,6 +213,7 @@ pub fn files(arena: Allocator, opts: Options, random: u32) (Error || error{OutOf
         \\const project = @import("project");
         \\const App = @import("App.zig");
         \\
+        \\/// Runs the app in its main window.
         \\pub fn main(init: std.process.Init) !void {
         \\    var app: App = .{};
         \\    try project.run(App, init, &app);
@@ -253,6 +254,7 @@ pub fn files(arena: Allocator, opts: Options, random: u32) (Error || error{OutOf
         \\
         \\clicks: u32 = 0,
         \\
+        \\/// The app after `msg`.
         \\pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) void {
         \\    _ = f;
         \\    switch (msg) {
@@ -362,19 +364,55 @@ pub fn create(gpa: Allocator, io: std.Io, path: []const u8, opts: Options, exist
         moved = true;
         return;
     }
-    // Beside what's there: each top-level entry moved in, none over another.
-    // ponytail: a failure among these renames leaves those moved before it
-    // (each one rename, none over a file: checked above).
+    // Beside what's there: each top-level entry moved in, never over one
+    // made since the check; a failure moves those moved back.
     var from = try cwd.openDir(io, tmp, .{ .iterate = true });
     defer from.close(io);
     var to = try cwd.openDir(io, path, .{});
     defer to.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
     var it = from.iterate();
-    while (try it.next(io)) |e| try std.Io.Dir.rename(from, e.name, to, e.name, io);
+    while (try it.next(io)) |e| try names.append(arena, try arena.dupe(u8, e.name));
+    if (@import("builtin").is_test and race and names.items.len > 0) {
+        raced = raced_buf[0..names.getLast().len];
+        @memcpy(@constCast(raced), names.getLast());
+        try to.writeFile(io, .{ .sub_path = raced, .data = "theirs" });
+    }
+    for (names.items, 0..) |name, i| renameNoReplace(io, from, to, name) catch |e| {
+        for (names.items[0..i]) |back| std.Io.Dir.rename(to, back, from, back, io) catch |b|
+            log.warn("{s} not moved back out of the folder: {t}", .{ back, b });
+        return e;
+    };
+}
+
+/// `name` moved from `from` to `to`, `WouldOverwrite` when `to` has one:
+/// on Linux in one step (renameat2's RENAME_NOREPLACE).
+fn renameNoReplace(io: std.Io, from: std.Io.Dir, to: std.Io.Dir, name: []const u8) !void {
+    if (@import("builtin").os.tag == .linux) {
+        const z = try std.posix.toPosixPath(name);
+        const linux = std.os.linux;
+        return switch (linux.errno(linux.renameat2(from.handle, &z, to.handle, &z, .{ .NOREPLACE = true }))) {
+            .SUCCESS => {},
+            .EXIST => error.WouldOverwrite,
+            .ACCES, .PERM => error.AccessDenied,
+            .NOSPC => error.NoSpaceLeft,
+            else => |e| std.posix.unexpectedErrno(e),
+        };
+    }
+    // ponytail: elsewhere a look then a rename, a window between them; the
+    // system's no-replace rename (renamex_np RENAME_EXCL on macOS,
+    // MoveFileEx without REPLACE_EXISTING on Windows) once the studio runs there.
+    if (to.statFile(io, name, .{ .follow_symlinks = false })) |_| return error.WouldOverwrite else |e| if (e != error.FileNotFound) return e;
+    try std.Io.Dir.rename(from, name, to, name, io);
 }
 
 /// Tests: the file `create` fails at, as a full disk would.
 var fail_at: ?usize = null;
+/// Tests: another program making the last entry moved after the check
+/// (a file holding "theirs"), its name kept in `raced`.
+var race = false;
+var raced_buf: [64]u8 = undefined;
+var raced: []const u8 = "";
 
 const testing = std.testing;
 
@@ -393,6 +431,31 @@ test "a package name and an app id from a name" {
     try testing.expect(Manifest.validAppId(idFromName(&ib, "2048")));
     const long: [200]u8 = @splat('x');
     try testing.expect(Manifest.validAppId(idFromName(&ib, &long)));
+}
+
+test "a name with a C1 control character isn't a name; other non-ASCII is" {
+    try testing.expect(!validName("a\u{85}b"));
+    try testing.expect(validName("Notizbüch ✓"));
+}
+
+test "beside what's there, an entry made meanwhile is never written over" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    var buf: [256]u8 = undefined;
+    try t.dir.createDirPath(testing.io, "mine");
+    try t.dir.writeFile(testing.io, .{ .sub_path = "mine/notes.txt", .data = "mine" });
+    const p = try tmpPath(&t, &buf, "mine");
+    // Another program makes the last entry after the check, before it moves.
+    race = true;
+    defer race = false;
+    try testing.expectError(error.WouldOverwrite, create(testing.allocator, testing.io, p, test_opts, .add_beside));
+    var d = try t.dir.openDir(testing.io, "mine", .{});
+    defer d.close(testing.io);
+    var b2: [16]u8 = undefined;
+    try testing.expectEqualStrings("theirs", try d.readFile(testing.io, raced, &b2));
+    // Nothing of the starter left: what moved before went back.
+    try testing.expectEqual(2, try entries(&t, "mine"));
+    try testing.expectEqual(1, try entries(&t, "."));
 }
 
 test "the starter's files: a manifest that reads, a package Zig takes, the generated build file" {

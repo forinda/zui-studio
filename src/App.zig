@@ -219,6 +219,11 @@ fn tookFolder(app: *App, f: *zui.Ui.Frame) !void {
 /// zoom and scroll, the selection. Values a state file holds out of range
 /// are brought within it (a layout that doesn't parse: the studio's own).
 pub fn openProject(app: *App, gpa: std.mem.Allocator, io: std.Io, path: []const u8, problem: ?*Manifest.Problem) !void {
+    // The one open saved first, so opening it again reads what's shown now.
+    if (app.project) |*cur| {
+        app.keep(cur) catch |e| log.warn("the studio's state for the project not kept: {t}", .{e});
+        if (!cur.state.read_only) cur.state.save() catch |e| log.warn("the studio's state for the project not saved: {t}", .{e});
+    }
     var p = try Project.open(gpa, io, path, problem);
     errdefer p.close();
     const v = try p.shownView();

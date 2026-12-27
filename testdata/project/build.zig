@@ -4,6 +4,7 @@
 const std = @import("std");
 const zui_project = @import("build/zui_project.zig");
 
+/// The app and its tests, wired by the generated build file.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
