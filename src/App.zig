@@ -206,13 +206,15 @@ fn zigChoice(app: *const App) toolchain.Choice {
 }
 
 /// The open project's `minimum_zig_version`, if it names one.
-fn projectMinimum(app: *const App, io: std.Io) ?std.SemanticVersion {
+fn projectMinimum(app: *const App, io: std.Io, buf: *[toolchain.max_minimum]u8) ?[]const u8 {
     const p = app.project orelse return null;
     var dir = std.Io.Dir.cwd().openDir(io, p.path, .{}) catch return null;
     defer dir.close(io);
     const bytes = dir.readFileAlloc(io, "build.zig.zon", app.gpa, .limited(64 * 1024)) catch return null;
     defer app.gpa.free(bytes);
-    return toolchain.minimumOf(app.gpa, bytes);
+    const text = toolchain.minimumOf(bytes) orelse return null;
+    @memcpy(buf[0..text.len], text);
+    return buf[0..text.len];
 }
 
 /// The Zig probe started when owed, then polled; frames asked while it
@@ -223,7 +225,8 @@ fn lookForZig(app: *App, f: *zui.Ui.Frame) !void {
     app.sources = s;
     if (app.zig_owed) {
         app.zig_owed = false;
-        try app.zig.start(s, io, app.zigChoice(), app.places, app.projectMinimum(io));
+        var min_buf: [toolchain.max_minimum]u8 = undefined;
+        try app.zig.start(s, io, app.zigChoice(), app.places, app.projectMinimum(io, &min_buf));
     }
     // The real clock, not the frame's: a stepped one (headless) would
     // run past the limit before the program had a chance to answer.

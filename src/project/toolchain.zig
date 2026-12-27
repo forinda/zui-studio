@@ -159,23 +159,28 @@ pub fn parseOutput(out: []const u8) union(enum) { version: std.SemanticVersion, 
     return .{ .version = std.SemanticVersion.parse(line) catch return .{ .problem = .garbage } };
 }
 
-/// A project's `minimum_zig_version`, from its `build.zig.zon`'s bytes
-/// (untrusted): null when it names none or doesn't read.
-pub fn minimumOf(gpa: Allocator, zon: []const u8) ?std.SemanticVersion {
+/// A project's `minimum_zig_version` as written, from its
+/// `build.zig.zon`'s bytes (untrusted; the text borrows them): null when
+/// it names none or it isn't a version of at most `max_minimum` bytes.
+pub fn minimumOf(zon: []const u8) ?[]const u8 {
     // ponytail: a text search for the field, not a parse (a
     // `build.zig.zon` holds enum literals and hashes ZON's parser takes
     // fine, but this is all the studio needs of it); a comment naming the
     // field before it would be read.
-    _ = gpa;
     const key = ".minimum_zig_version";
     const at = std.mem.indexOf(u8, zon, key) orelse return null;
     const rest = zon[at + key.len ..];
     const q = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
     if (std.mem.indexOfNone(u8, rest[0..q], " \t\r\n=") != null) return null;
     const end = std.mem.indexOfScalarPos(u8, rest, q + 1, '"') orelse return null;
-    if (end - q > 64) return null;
-    return std.SemanticVersion.parse(rest[q + 1 .. end]) catch null;
+    const text = rest[q + 1 .. end];
+    if (text.len > max_minimum) return null;
+    _ = std.SemanticVersion.parse(text) catch return null;
+    return text;
 }
+
+/// A minimum version's longest text.
+pub const max_minimum = 64;
 
 /// Which Zig to look at: the project's choice wins over the studio's,
 /// either over what's found.
@@ -198,8 +203,10 @@ pub const Probe = struct {
     /// Left to look at, the first first (owned).
     queue: std.ArrayList([]u8) = .empty,
     next: usize = 0,
-    /// The project's `minimum_zig_version`.
+    /// The project's `minimum_zig_version`, read from its own copy of
+    /// the text (`minimum_buf`).
     minimum: ?std.SemanticVersion = null,
+    minimum_buf: [max_minimum]u8 = undefined,
     proc: ?Sources.Process = null,
     started_ms: i64 = 0,
     out: [max_output]u8 = undefined,
@@ -221,14 +228,18 @@ pub const Probe = struct {
 
     /// Starts over on `choice`, else on what `places` holds. What ran
     /// before is stopped.
-    pub fn start(p: *Probe, s: ?*Sources, io: std.Io, choice: Choice, places: Places, minimum: ?std.SemanticVersion) error{OutOfMemory}!void {
+    pub fn start(p: *Probe, s: ?*Sources, io: std.Io, choice: Choice, places: Places, minimum_text: ?[]const u8) error{OutOfMemory}!void {
         p.stop(s);
         freeAll(p.gpa, &p.queue);
         p.queue = .empty;
         p.next = 0;
         p.first = null;
         p.result = null;
-        p.minimum = minimum;
+        p.minimum = null;
+        if (minimum_text) |t| if (t.len <= max_minimum) {
+            @memcpy(p.minimum_buf[0..t.len], t);
+            p.minimum = std.SemanticVersion.parse(p.minimum_buf[0..t.len]) catch null;
+        };
         p.generation +%= 1;
         if (choice.path()) |c| {
             try p.queue.append(p.gpa, try p.gpa.dupe(u8, c));
@@ -419,9 +430,10 @@ test "zig version read: a version, garbage, nothing; 0.17 needed, the project's 
     try testing.expectEqual(null, check(.{ .major = 0, .minor = 17, .patch = 2 }, null));
     try testing.expectEqual(Problem.wrong_version, check(.{ .major = 0, .minor = 16, .patch = 0 }, null).?);
     try testing.expectEqual(Problem{ .older_than_project = .{ .major = 0, .minor = 17, .patch = 3 } }, check(.{ .major = 0, .minor = 17, .patch = 1 }, .{ .major = 0, .minor = 17, .patch = 3 }).?);
-    try testing.expectEqual(std.SemanticVersion{ .major = 0, .minor = 17, .patch = 0 }, minimumOf(testing.allocator, ".{ .name = .x, .minimum_zig_version = \"0.17.0\", }").?);
-    try testing.expectEqual(null, minimumOf(testing.allocator, ".{ .name = .x }"));
-    try testing.expectEqual(null, minimumOf(testing.allocator, ".{ .minimum_zig_version = .x, \"0.1.0\" }"));
+    try testing.expectEqualStrings("0.17.0", minimumOf(".{ .name = .x, .minimum_zig_version = \"0.17.0\", }").?);
+    try testing.expectEqual(null, minimumOf(".{ .name = .x }"));
+    try testing.expectEqual(null, minimumOf(".{ .minimum_zig_version = .x, \"0.1.0\" }"));
+    try testing.expectEqual(null, minimumOf(".{ .minimum_zig_version = \"not\" }"));
 }
 
 test "a probe takes the first usable Zig; each problem said in words" {
@@ -464,7 +476,7 @@ test "a probe takes the first usable Zig; each problem said in words" {
     // The project's minimum, then the project's own choice winning.
     var b1: [128]u8 = undefined;
     var b2: [128]u8 = undefined;
-    try p.start(&s, testing.io, .{ .global = try tmpPath(&t, &b1, "good/zig") }, .{}, .{ .major = 0, .minor = 17, .patch = 1 });
+    try p.start(&s, testing.io, .{ .global = try tmpPath(&t, &b1, "good/zig") }, .{}, "0.17.1");
     try settle(&p, &s);
     try testing.expect(std.mem.indexOf(u8, said(p.result.?, &msg), "the project asks for 0.17.1 or newer") != null);
     try p.start(&s, testing.io, .{ .project = try tmpPath(&t, &b2, "good/zig"), .global = try tmpPath(&t, &b1, "old/zig") }, .{}, null);
@@ -473,6 +485,23 @@ test "a probe takes the first usable Zig; each problem said in words" {
     // Nothing chosen and nothing found.
     try p.start(&s, testing.io, .{}, .{}, null);
     try testing.expectStringStartsWith(said(p.result.?, &msg), "No Zig found");
+}
+
+test "the project's minimum is the probe's own copy: the text it came from may be freed" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try fakeZig(&t, "good/zig", "echo 0.17.0");
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    var p: Probe = .init(testing.allocator);
+    defer p.deinit(&s);
+    const text = try testing.allocator.dupe(u8, "0.17.1-dev.5");
+    var b: [128]u8 = undefined;
+    try p.start(&s, testing.io, .{ .global = try tmpPath(&t, &b, "good/zig") }, .{}, text);
+    @memset(text, 'x');
+    testing.allocator.free(text);
+    try settle(&p, &s);
+    try testing.expectEqualStrings("dev.5", p.result.?.problem.?.older_than_project.pre.?);
 }
 
 test "a probe of what's found passes over the wrong versions to a usable one" {
