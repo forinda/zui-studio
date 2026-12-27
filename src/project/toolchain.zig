@@ -51,6 +51,9 @@ pub const Problem = union(enum) {
     older_than_project: std.SemanticVersion,
     /// `zig version` didn't answer within the limit: stopped.
     hung,
+    /// Not the program allowed (another file now, or other contents):
+    /// not run.
+    changed,
 };
 
 /// A Zig looked at: its path (owned by the probe), its version when it
@@ -80,6 +83,7 @@ pub const Found = struct {
             .wrong_version => try w.print("“{s}” is Zig {f}; zui needs 0.17.", .{ f.path, f.version.? }),
             .older_than_project => |min| try w.print("“{s}” is Zig {f}; the project asks for {f} or newer.", .{ f.path, f.version.?, min }),
             .hung => try w.print("“{s}” didn't answer “zig version” within {d} seconds, so it was stopped.", .{ f.path, Probe.default_limit_ms / 1000 }),
+            .changed => try w.print("“{s}” changed since it was allowed, so it wasn't run.", .{f.path}),
         }
     }
 };
@@ -192,6 +196,46 @@ pub fn projectZigPath(buf: []u8, dir: []const u8, value: []const u8) error{ NotA
     return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, value }) catch error.NameTooLong;
 }
 
+/// A program as it was allowed: the file its path leads to and a
+/// SHA-256 of its contents.
+pub const Pin = struct {
+    real_buf: [std.fs.max_path_bytes]u8 = undefined,
+    real_len: usize = 0,
+    sha: [32]u8 = undefined,
+
+    pub fn real(p: *const Pin) []const u8 {
+        return p.real_buf[0..p.real_len];
+    }
+
+    pub fn eql(a: *const Pin, b: *const Pin) bool {
+        return std.mem.eql(u8, a.real(), b.real()) and std.mem.eql(u8, &a.sha, &b.sha);
+    }
+};
+
+/// The program at `path` pinned: the file it leads to, its contents
+/// hashed; null when it doesn't read.
+// ponytail: hashed on the frame thread each time a project's Zig is
+// checked or run (a Zig is ~170 MB: a fraction of a second); off it with
+// a background task once zui's (`zui.Task`, newer than v0.15.0) is here.
+pub fn pinOf(io: std.Io, path: []const u8) ?Pin {
+    var pin: Pin = .{};
+    pin.real_len = std.Io.Dir.cwd().realPathFile(io, path, &pin.real_buf) catch return null;
+    var file = std.Io.Dir.cwd().openFile(io, pin.real(), .{}) catch return null;
+    defer file.close(io);
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = file.readStreaming(io, &.{&buf}) catch |e| switch (e) {
+            error.EndOfStream => break,
+            else => return null,
+        };
+        if (n == 0) break;
+        h.update(buf[0..n]);
+    }
+    h.final(&pin.sha);
+    return pin;
+}
+
 /// Which Zig to look at: the project's choice wins over the studio's,
 /// either over what's found.
 pub const Choice = struct {
@@ -229,6 +273,9 @@ pub const Probe = struct {
     limit_ms: u32 = default_limit_ms,
     /// Bumped each time `result` changes.
     generation: u32 = 0,
+    /// The program the chosen path must still be (a project's Zig as
+    /// allowed): checked just before it runs.
+    pin: ?Pin = null,
 
     pub const default_limit_ms = 3000;
 
@@ -239,6 +286,12 @@ pub const Probe = struct {
     /// Starts over on `choice`, else on what `places` holds. What ran
     /// before is stopped.
     pub fn start(p: *Probe, s: ?*Sources, io: std.Io, choice: Choice, places: Places, minimum_text: ?[]const u8) error{OutOfMemory}!void {
+        return p.startPinned(s, io, choice, places, minimum_text, null);
+    }
+
+    /// `start`, the chosen path checked to be `pin`'s program first.
+    pub fn startPinned(p: *Probe, s: ?*Sources, io: std.Io, choice: Choice, places: Places, minimum_text: ?[]const u8, pin: ?Pin) error{OutOfMemory}!void {
+        p.pin = if (choice.path() != null) pin else null;
         p.stop(s);
         freeAll(p.gpa, &p.queue);
         p.queue = .empty;
@@ -300,6 +353,13 @@ pub const Probe = struct {
                 } else |_| {
                     p.met(.{ .path = path, .problem = .not_found });
                     continue;
+                }
+                if (p.pin) |*want| {
+                    const now = pinOf(io, path);
+                    if (now == null or !now.?.eql(want)) {
+                        p.met(.{ .path = path, .problem = .changed });
+                        continue;
+                    }
                 }
                 p.proc = s.spawn(io, &.{ path, "version" }, .{ .stdin = .ignore, .stderr = .ignore }) catch |e| {
                     log.info("{s} didn't start: {t}", .{ path, e });
@@ -556,4 +616,27 @@ test "a probe of what's found passes over the wrong versions to a usable one" {
     try p.start(&s, testing.io, .{}, .{ .path = path }, null);
     try settle(&p, &s);
     try testing.expect(std.mem.endsWith(u8, p.usable().?, "b/zig"));
+}
+
+test "a pinned Zig is checked just before it runs: another file or other contents, not run" {
+    var t = testing.tmpDir(.{ .iterate = true });
+    defer t.cleanup();
+    try fakeZig(&t, "p/zig", "touch \"$(dirname \"$0\")/ran\"; echo 0.17.0");
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    var p: Probe = .init(testing.allocator);
+    defer p.deinit(&s);
+    var b: [128]u8 = undefined;
+    const path = try tmpPath(&t, &b, "p/zig");
+    const pin = pinOf(testing.io, path).?;
+    try p.startPinned(&s, testing.io, .{ .project = path }, .{}, null, pin);
+    try settle(&p, &s);
+    try testing.expect(p.usable() != null);
+    try t.dir.deleteFile(testing.io, "p/ran");
+    // Changed after it was pinned: the probe refuses it unrun.
+    try fakeZig(&t, "p/zig", "touch \"$(dirname \"$0\")/ran\"; echo 0.17.0 # other");
+    try p.startPinned(&s, testing.io, .{ .project = path }, .{}, null, pin);
+    try settle(&p, &s);
+    try testing.expect(p.result.?.problem.? == .changed);
+    try testing.expectError(error.FileNotFound, t.dir.statFile(testing.io, "p/ran", .{}));
 }

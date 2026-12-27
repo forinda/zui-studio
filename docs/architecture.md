@@ -210,9 +210,12 @@ no answer. Changing a path looks again at once.
 A project's `.zig` is untrusted (a cloned project's manifest may name any program): it is never run until the
 person allows it. Opening a project naming one asks "Use This Project's Zig?" (Allow, Don't Allow); until then, and
 after a no, the Zig for all projects or the one found is used. A yes is kept in the studio's own settings (never in
-the project), under a key made from the project's canonical folder and the exact `.zig` value, so either changing
-asks again; a path the person types in Preferences for the project is their yes. A relative value is made whole
-from the project's folder before it is looked at or run; a bare name (`zig`) is never looked up on `PATH` nor run.
+the project), under a key made from the project's canonical folder and the exact `.zig` value, together with the
+program's real path and a SHA-256 of its contents; either changing asks again, and both are checked again just before
+each run. A program inside the project's folder (a clone can change it) is allowed for the session only, never kept.
+Preferences' paths take effect only on Apply: nothing typed on the way is looked at, run or allowed; a project path
+applied is the person's yes, given only once it is written to the manifest. A relative value is made whole from the
+project's folder before it is looked at or run; a bare name (`zig`) is never looked up on `PATH` nor run.
 `zig version`'s output is read a bounded amount each poll, the deadline checked first; past 256 bytes it isn't
 Zig and is stopped at once.
 
