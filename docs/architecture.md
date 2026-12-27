@@ -295,3 +295,18 @@ it as any action.
 Limits: the design file is a stand-in, a JSON of the document's nodes (numbers held within ±100,000, parents only
 earlier frames, at most 256 nodes), until screens are saved as their ZON (#1).
 
+### Editing nodes
+
+Edit has Delete (Delete), Duplicate (Ctrl+D: offset by 10 px, the copy selected), Cut, Copy and Paste (Ctrl+X, C,
+V); a frame goes with everything in it. Each of them is one undo step (`zui.History` of whole-document snapshots;
+Undo Ctrl+Z, Redo Ctrl+Shift+Z). Copy puts the nodes on the clipboard as ZON under the studio's own type
+`application/x.zui-studio.nodes+zon` (kind, name, rect, fill, parent as an index into the list), the same text as
+plain text for other apps. Paste takes the studio's nodes (from this window or another) placed at the view's top-left,
+a little in, keeping their names, fills and frames; else plain text, as a text node named by its first line. The
+pasted ZON is untrusted: its tokens and nesting checked before Zig's parser (a `-` before a number allowed), at most
+what fits in the document, numbers held within ±100,000, a parent only an earlier frame of the paste.
+
+Limits: moves and property edits aren't undo steps yet (#2); no PNG of the nodes rides along for other apps
+(drawing nodes off the window, `Ui.toBitmap`, is newer than zui v0.15.0); a pasted image isn't imported (the
+asset panel's work).
+

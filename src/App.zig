@@ -28,6 +28,14 @@ pub const Tool = enum { move, frame, rectangle, ellipse, text, hand };
 
 gpa: std.mem.Allocator,
 doc: Document = .sample(),
+/// Undo and redo of the edits that are steps: delete, duplicate, cut and
+/// paste (`DocChange`: the document before and after).
+// ponytail: whole-document snapshots (~15 KB a step, 100 steps), and
+// moves and property edits aren't steps yet: those come with #2.
+history: History,
+/// A paste waits for another app's data (`Frame.pasteData` null until a
+/// paste event).
+paste_wanted: bool = false,
 tool: Tool = .move,
 /// Canvas zoom: 1 is 100 %.
 zoom: f32 = 1,
@@ -136,7 +144,7 @@ fn idOk(_: ?*const anyopaque, v: []const u8) bool {
 
 /// The studio's state, its project closed.
 pub fn init(gpa: std.mem.Allocator) !App {
-    return .{ .gpa = gpa, .zig = .init(gpa), .new_form = try .init(gpa, .{}, .{ .rules = &new_rules, .show = .blur }) };
+    return .{ .gpa = gpa, .zig = .init(gpa), .history = .init(gpa, .{}), .new_form = try .init(gpa, .{}, .{ .rules = &new_rules, .show = .blur }) };
 }
 
 /// Takes `settings` (the studio's own), the paths they keep shown in
@@ -157,6 +165,7 @@ pub const setting_autosave = "autosave";
 
 pub fn deinit(app: *App) void {
     app.closeProject();
+    app.history.deinit();
     app.new_form.deinit();
     for ([_]*std.ArrayList(u8){ &app.new_auto_id, &app.new_note, &app.new_confirmed, &app.pref_zig, &app.pref_zig_project, &app.pref_zls, &app.zig_session_record, &app.build_output, &app.build_opened, &app.pkg_name, &app.pkg_url, &app.pkg_status, &app.pkg_adding }) |l| l.deinit(app.gpa);
     if (app.pkg_before) |bytes| app.gpa.free(bytes);
@@ -201,16 +210,31 @@ fn bringForward(app: *App, which: u16) void {
 
 pub const Msg = union(enum) { action: []const u8 };
 
+/// One undo step: the document before and after.
+pub const DocChange = struct {
+    before: Document,
+    after: Document,
+
+    pub fn apply(c: *const DocChange, app: *App) !void {
+        app.doc = c.after;
+    }
+
+    pub fn revert(c: *const DocChange, app: *App) !void {
+        app.doc = c.before;
+    }
+};
+const History = zui.History(*App, DocChange);
+
 /// The actions the menus, the toolbar and the shortcuts fire.
 fn actions(app: *const App, f: *zui.Ui.Frame) ![]zui.Action {
     return f.arena.dupe(zui.Action, &.{
         .{ .name = "new", .label = "New", .shortcut = .ctrl(.n) },
-        // ponytail: Open, Undo and Redo are placeholders, disabled until
-        // opening zui screens and zui.History land.
+        // ponytail: Open is a placeholder, disabled until opening zui
+        // screens lands.
         .{ .name = "open", .label = "Open…", .shortcut = .ctrl(.o), .enabled = false },
         .{ .name = "save", .label = "Save", .shortcut = .ctrl(.s), .enabled = app.project != null },
-        .{ .name = "undo", .label = "Undo", .shortcut = .ctrl(.z), .enabled = false },
-        .{ .name = "redo", .label = "Redo", .shortcut = .{ .key = .z, .mods = .{ .ctrl = true, .shift = true } }, .enabled = false },
+        .{ .name = "undo", .label = "Undo", .shortcut = .ctrl(.z), .enabled = app.history.canUndo() },
+        .{ .name = "redo", .label = "Redo", .shortcut = .{ .key = .z, .mods = .{ .ctrl = true, .shift = true } }, .enabled = app.history.canRedo() },
         .{ .name = "zoom_in", .label = "Zoom In", .shortcut = .ctrl(.equal), .enabled = app.zoom < max_zoom },
         .{ .name = "zoom_out", .label = "Zoom Out", .shortcut = .ctrl(.minus), .enabled = app.zoom > min_zoom },
         .{ .name = "zoom_fit", .label = "Zoom to Fit", .shortcut = .ctrl(.@"0") },
@@ -226,6 +250,11 @@ fn actions(app: *const App, f: *zui.Ui.Frame) ![]zui.Action {
         .{ .name = "build", .label = "Build", .shortcut = .ctrl(.b), .enabled = app.canBuild() },
         .{ .name = "run", .label = "Run", .shortcut = .{ .key = .f5 }, .enabled = app.canBuild() },
         .{ .name = "stop", .label = "Stop", .shortcut = .{ .key = .f5, .mods = .{ .shift = true } }, .enabled = app.building() },
+        .{ .name = "delete", .label = "Delete", .shortcut = .{ .key = .delete }, .enabled = app.doc.selected != null },
+        .{ .name = "duplicate", .label = "Duplicate", .shortcut = .ctrl(.d), .enabled = app.doc.selected != null },
+        .{ .name = "cut", .label = "Cut", .shortcut = .ctrl(.x), .enabled = app.doc.selected != null },
+        .{ .name = "copy", .label = "Copy", .shortcut = .ctrl(.c), .enabled = app.doc.selected != null },
+        .{ .name = "paste", .label = "Paste", .shortcut = .ctrl(.v) },
         .{ .name = "packages", .label = "Packages…", .shortcut = .{ .key = .p, .mods = .{ .ctrl = true, .shift = true } }, .enabled = app.project != null },
     });
 }
@@ -270,6 +299,28 @@ pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) !void {
         return app.preference(name);
     }
     if (eql(u8, name, "new")) app.doc = .{};
+    if (eql(u8, name, "undo")) {
+        _ = app.history.undo(app) catch |e| log.warn("undo failed: {t}", .{e});
+        return;
+    }
+    if (eql(u8, name, "redo")) {
+        _ = app.history.redo(app) catch |e| log.warn("redo failed: {t}", .{e});
+        return;
+    }
+    if (eql(u8, name, "delete") or eql(u8, name, "cut")) {
+        const i = app.doc.selected orelse return;
+        if (eql(u8, name, "cut")) try app.copyNode(f, i);
+        var after = app.doc;
+        after.remove(i);
+        return app.step(after);
+    }
+    if (eql(u8, name, "copy")) return app.copyNode(f, app.doc.selected orelse return);
+    if (eql(u8, name, "duplicate")) {
+        var after = app.doc;
+        _ = after.duplicate(app.doc.selected orelse return, 10, 10) catch return log.info("the design is full: not duplicated", .{});
+        return app.step(after);
+    }
+    if (eql(u8, name, "paste")) return app.pasteNow(f);
     if (eql(u8, name, "zoom_in")) app.zoom = @min(max_zoom, app.zoom * 1.25);
     if (eql(u8, name, "zoom_out")) app.zoom = @max(min_zoom, app.zoom / 1.25);
     if (eql(u8, name, "zoom_fit")) {
@@ -348,6 +399,56 @@ fn pollJob(app: *App, f: *zui.Ui.Frame) void {
     if (!j.running()) return;
     _ = j.poll(app.gpa, s, f.exits, &app.build_output);
     if (j.running()) f.redrawIn(100) else if (j.kind == .fetch) app.fetched(f) else if (j.failed()) app.bringForward(build_panel);
+}
+
+/// `after` as the document, one undo step.
+fn step(app: *App, after: Document) !void {
+    try app.history.do(app, .{ .before = app.doc, .after = after });
+}
+
+/// Node `i` on the clipboard: the studio's nodes as ZON, the same as
+/// text for other apps.
+// ponytail: no PNG of them beside it: drawing nodes off the window
+// (`Ui.toBitmap`) is newer than zui v0.15.0.
+fn copyNode(app: *App, f: *zui.Ui.Frame, i: u16) !void {
+    var out: std.Io.Writer.Allocating = .init(f.arena);
+    try app.doc.writeNodes(i, &out.writer);
+    _ = try f.copyData(&.{
+        .{ .mime = Document.clip_mime, .data = out.written() },
+        .{ .mime = "text/plain;charset=utf-8", .data = out.written() },
+    });
+}
+
+/// Where a paste goes: the view's top-left, a little in, in document units.
+fn pastePlace(app: *const App) [2]f32 {
+    return .{ -app.pan[0] / app.zoom + 40 / app.zoom, -app.pan[1] / app.zoom + 40 / app.zoom };
+}
+
+/// Ctrl+V: the studio's nodes, else text as a text node; another app's
+/// data still being read waits for its paste event.
+fn pasteNow(app: *App, f: *zui.Ui.Frame) !void {
+    const data = try f.pasteData(&.{ Document.clip_mime, "text/plain;charset=utf-8" }) orelse {
+        app.paste_wanted = true;
+        return;
+    };
+    app.paste_wanted = false;
+    const at = app.pastePlace();
+    var after = app.doc;
+    if (std.mem.eql(u8, data.mime, Document.clip_mime)) {
+        _ = after.paste(app.gpa, data.data, at[0], at[1]) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => return log.info("the clipboard's nodes didn't read: {t}", .{e}),
+        };
+    } else {
+        // Text: a text node named by its first line.
+        const line = std.mem.trim(u8, data.data[0 .. std.mem.indexOfScalar(u8, data.data, '\n') orelse data.data.len], " \t\r");
+        if (line.len == 0 or !std.unicode.utf8ValidateSlice(line)) return;
+        var cut = @min(line.len, Document.max_name);
+        while (cut > 0 and cut < line.len and (line[cut] & 0xc0) == 0x80) cut -= 1;
+        const k = after.add(.text, line[0..cut], .{ .x = at[0], .y = at[1], .w = 200, .h = 40 }, .hex(0x241f31), null) catch return;
+        after.select(k);
+    }
+    try app.step(after);
 }
 
 /// Whether edits are saved a moment after they stop (a preference, on
@@ -875,6 +976,10 @@ fn keep(app: *const App, p: *Project) !void {
 
 /// Draws a frame of the window.
 pub fn build(app: *App, f: *zui.Ui.Frame) !void {
+    if (app.paste_wanted) for (f.events) |e| if (e == .paste) {
+        try app.pasteNow(f);
+        break;
+    };
     app.keepDesign(f);
     f.title = if (app.unsaved) "• zui Studio" else "zui Studio";
     if (f.close_requested) {
@@ -900,9 +1005,9 @@ fn screen(app: *const App, ui: *Ui) void {
     _ = ui.root().mount(.{
         ui.menuBar(&.{
             .{ .label = "File", .items = &.{ .{ .action = &acts[15] }, .{ .action = &acts[0] }, .{ .action = &acts[1] }, .{ .action = &acts[2] } } },
-            .{ .label = "Edit", .items = &.{ .{ .action = &acts[3] }, .{ .action = &acts[4] }, .{ .label = "", .separator = true }, .{ .action = &acts[16] } } },
+            .{ .label = "Edit", .items = &.{ .{ .action = &acts[3] }, .{ .action = &acts[4] }, .{ .label = "", .separator = true }, .{ .action = &acts[22] }, .{ .action = &acts[23] }, .{ .action = &acts[24] }, .{ .action = &acts[21] }, .{ .action = &acts[20] }, .{ .label = "", .separator = true }, .{ .action = &acts[16] } } },
             .{ .label = "View", .items = &.{ .{ .action = &acts[5] }, .{ .action = &acts[6] }, .{ .action = &acts[7] } } },
-            .{ .label = "Project", .items = &.{.{ .action = &acts[20] }} },
+            .{ .label = "Project", .items = &.{.{ .action = &acts[25] }} },
             .{ .label = "Run", .items = &.{ .{ .action = &acts[17] }, .{ .action = &acts[18] }, .{ .action = &acts[19] } } },
             .{ .label = "Help", .items = &.{.{ .action = &acts[8] }} },
         }).set(.label, "Menu").set(.width, .grow).set(.height, row_h),

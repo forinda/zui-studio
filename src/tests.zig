@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const zui = @import("zui");
+const Document = @import("Document.zig");
 const App = @import("App.zig");
 const Project = @import("project/Project.zig");
 const starter = @import("project/starter.zig");
@@ -971,4 +972,81 @@ test "Preferences › Editing › Save Automatically turns autosave off, kept in
     zui.testing.click(try s.window(), try s.find(.{ .role = .@"switch", .label = "Save Automatically" }));
     try s.run();
     try testing.expectEqual(false, s.app.settings.?.getBool("autosave").?);
+}
+
+fn layerNamed(s: *Studio, name: []const u8) !void {
+    zui.testing.click(try s.window(), try s.find(.{ .role = .label, .label = name }));
+    try s.run();
+}
+
+test "Delete, Ctrl+D, Ctrl+X and Ctrl+V on the selection, each one undo step" {
+    var s: Studio = .init();
+    defer s.deinit();
+    try s.run();
+    const n0 = s.app.doc.len;
+    try layerNamed(&s, "Ellipse 1");
+    zui.testing.press(try s.window(), .delete, .{});
+    try s.run();
+    try testing.expectEqual(n0 - 1, s.app.doc.len);
+    zui.testing.press(try s.window(), .z, .{ .ctrl = true });
+    try s.run();
+    try testing.expectEqual(n0, s.app.doc.len);
+    try testing.expectEqualStrings("Ellipse 1", s.app.doc.nodes[2].name());
+    zui.testing.press(try s.window(), .z, .{ .ctrl = true, .shift = true });
+    try s.run();
+    try testing.expectEqual(n0 - 1, s.app.doc.len);
+    zui.testing.press(try s.window(), .z, .{ .ctrl = true });
+    try s.run();
+    // Duplicate: offset by 10.
+    try layerNamed(&s, "Rectangle 1");
+    zui.testing.press(try s.window(), .d, .{ .ctrl = true });
+    try s.run();
+    try testing.expectEqual(n0 + 1, s.app.doc.len);
+    try testing.expectEqual(s.app.doc.nodes[1].rect.x + 10, s.app.doc.nodes[n0].rect.x);
+    zui.testing.press(try s.window(), .z, .{ .ctrl = true });
+    try s.run();
+    try testing.expectEqual(n0, s.app.doc.len);
+    // Cut then paste: gone, then back, placed in view.
+    try testing.expectEqual(@as(?u16, 1), s.app.doc.selected);
+    zui.testing.press(try s.window(), .x, .{ .ctrl = true });
+    try s.run();
+    try testing.expectEqual(n0 - 1, s.app.doc.len);
+    try testing.expect(s.win.?.clipboardAs(Document.clip_mime) != null);
+    // The same window: its clipboard holds the copy.
+    zui.testing.press(&s.win.?, .v, .{ .ctrl = true });
+    try s.run();
+    try testing.expectEqual(n0, s.app.doc.len);
+    try testing.expectEqualStrings("Rectangle 1", s.app.doc.nodes[n0 - 1].name());
+    zui.testing.press(try s.window(), .z, .{ .ctrl = true });
+    try s.run();
+    try testing.expectEqual(n0 - 1, s.app.doc.len);
+}
+
+test "nodes copied in one window paste in another with their fills and names; text pastes as a text node" {
+    var a: Studio = .init();
+    defer a.deinit();
+    try a.run();
+    try layerNamed(&a, "Frame 1");
+    zui.testing.press(try a.window(), .c, .{ .ctrl = true });
+    try a.run();
+    const zon = try gpa.dupe(u8, a.win.?.clipboardAs(Document.clip_mime).?);
+    defer gpa.free(zon);
+    var b: Studio = .init();
+    defer b.deinit();
+    b.app.doc = .{};
+    _ = try (try b.window()).setClipboardData(&.{.{ .mime = Document.clip_mime, .data = zon }});
+    zui.testing.press(&b.win.?, .v, .{ .ctrl = true });
+    try b.run();
+    try testing.expectEqual(@as(u16, 4), b.app.doc.len);
+    try testing.expectEqualStrings("Ellipse 1", b.app.doc.nodes[2].name());
+    try testing.expectEqual(a.app.doc.nodes[2].fill, b.app.doc.nodes[2].fill);
+    try testing.expectEqual(@as(?u16, 0), b.app.doc.nodes[2].parent);
+    // Placed in view: its top-left where the view's is, a little in.
+    try testing.expectEqual(-b.app.pan[0] / b.app.zoom + 40 / b.app.zoom, b.app.doc.nodes[0].rect.x);
+    _ = try (try b.window()).setClipboardData(&.{.{ .mime = "text/plain;charset=utf-8", .data = "Hello there" }});
+    zui.testing.press(&b.win.?, .v, .{ .ctrl = true });
+    try b.run();
+    try testing.expectEqual(@as(u16, 5), b.app.doc.len);
+    try testing.expectEqual(Document.Kind.text, b.app.doc.nodes[4].kind);
+    try testing.expectEqualStrings("Hello there", b.app.doc.nodes[4].name());
 }

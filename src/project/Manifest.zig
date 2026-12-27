@@ -522,6 +522,12 @@ pub fn validAppId(id: []const u8) bool {
 // `shallow`), not public; this one is the manifest's own until zui
 // exports it (z-ui gap).
 pub fn shallow(src: [:0]const u8, at: *usize) error{ TooDeep, Malformed }!void {
+    return shallowWith(src, at, false);
+}
+
+/// `shallow`, and with `signed` a `-` before a number too (the studio's
+/// clipboard nodes, whose places may be negative).
+pub fn shallowWith(src: [:0]const u8, at: *usize, signed: bool) error{ TooDeep, Malformed }!void {
     var tokens: std.zig.Tokenizer = .init(src);
     var depth: usize = 0;
     var after_period = false;
@@ -542,6 +548,10 @@ pub fn shallow(src: [:0]const u8, at: *usize) error{ TooDeep, Malformed }!void {
                 } else return error.Malformed;
             },
             .number_literal => if (word.len > max_number) return error.Malformed,
+            .minus => {
+                const n = tokens.next();
+                if (!signed or n.tag != .number_literal or n.loc.end - n.loc.start > max_number) return error.Malformed;
+            },
             .period, .equal, .comma, .string_literal, .multiline_string_literal_line, .doc_comment, .container_doc_comment => {},
             else => return error.Malformed,
         }
